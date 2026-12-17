@@ -29,15 +29,21 @@ pub struct Progress {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuildSource {
-    Sunbird,
-    DiscordLatest,
+    Latest,
+    SunbirdRecommended,
+    SunbirdPrevious,
+    ManifestDelta,
+    Custom,
 }
 
 impl BuildSource {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Sunbird => "Sunbird recommendation (tested)",
-            Self::DiscordLatest => "latest version",
+            Self::Latest => "latest stable",
+            Self::SunbirdRecommended => "Sunbird recommendation (tested)",
+            Self::SunbirdPrevious => "Sunbird previous pin",
+            Self::ManifestDelta => "manifest delta",
+            Self::Custom => "custom version",
         }
     }
 }
@@ -45,10 +51,55 @@ impl BuildSource {
 #[derive(Clone, Debug)]
 pub struct BuildInfo {
     pub version: String,
-    pub url: String,
-    pub sha256: String,
-    pub size: u64,
+    /// Known only for versions published in a manifest/pin.
+    pub sha256: Option<String>,
+    pub size: Option<u64>,
     pub source: BuildSource,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VersionCatalog {
+    pub latest: Option<BuildInfo>,
+    pub recommended: Option<BuildInfo>,
+    /// Other selectable versions (Sunbird's previous pin, manifest deltas...).
+    pub others: Vec<BuildInfo>,
+    /// Partial fetch errors (one source failed but the catalog is usable).
+    pub notices: Vec<String>,
+}
+
+impl VersionCatalog {
+    pub fn lookup(&self, version: &str) -> Option<&BuildInfo> {
+        self.latest
+            .iter()
+            .chain(self.recommended.iter())
+            .chain(self.others.iter())
+            .find(|build| build.version == version)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum VersionChoice {
+    #[default]
+    Newest,
+    Recommended,
+    Known(String),
+    Custom,
+}
+
+impl VersionChoice {
+    /// The concrete version string for this choice, or `None` if it cannot be
+    /// resolved yet (catalog still loading) or the custom text is invalid.
+    pub fn selected_version(&self, catalog: &VersionCatalog, custom: &str) -> Option<String> {
+        match self {
+            Self::Newest => catalog.latest.as_ref().map(|b| b.version.clone()),
+            Self::Recommended => catalog.recommended.as_ref().map(|b| b.version.clone()),
+            Self::Known(version) => Some(version.clone()),
+            Self::Custom => {
+                let version = custom.trim();
+                is_valid_version(version).then(|| version.to_string())
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -57,6 +108,30 @@ pub struct InstallReport {
     pub target: PathBuf,
     pub backup: Option<PathBuf>,
     pub warnings: Vec<String>,
+    /// True when a known SHA-256 was checked.
+    pub verified: bool,
+}
+
+/// Stable-channel full-distro URL for a version.
+pub fn distro_url_for(platform: &str, arch: &str, version: &str) -> String {
+    format!(
+        "https://stable.dl2.discordapp.net/distro/phoenix/stable/{platform}/{arch}/{version}/full.distro"
+    )
+}
+
+pub fn distro_url(layout: Layout, version: &str) -> String {
+    distro_url_for(layout.manifest_platform(), Layout::manifest_arch(), version)
+}
+
+/// A version may only contain digits and dots, so it is safe inside a URL.
+pub fn is_valid_version(version: &str) -> bool {
+    let version = version.trim();
+    !version.is_empty()
+        && version.len() <= 40
+        && version.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && version.chars().any(|c| c.is_ascii_digit())
+        && !version.starts_with('.')
+        && !version.ends_with('.')
 }
 
 // ---------------------------------------------------------------------------
@@ -71,23 +146,31 @@ struct SunbirdDiscordJson {
 #[derive(Deserialize)]
 struct SunbirdDistro {
     version: String,
-    url: String,
     sha256: String,
     #[serde(default)]
     size: u64,
+    #[serde(default)]
+    previous: Option<Box<SunbirdDistro>>,
 }
 
 #[derive(Deserialize)]
 struct DiscordManifest {
     full: DiscordFull,
+    #[serde(default)]
+    deltas: Vec<DiscordDelta>,
 }
 
 #[derive(Deserialize)]
 struct DiscordFull {
     host_version: Vec<u64>,
     package_sha256: String,
+    #[serde(default)]
     package_size: u64,
-    url: String,
+}
+
+#[derive(Deserialize)]
+struct DiscordDelta {
+    host_version: Vec<u64>,
 }
 
 fn agent() -> ureq::Agent {
@@ -102,6 +185,12 @@ fn agent() -> ureq::Agent {
 
 fn http_error(err: ureq::Error) -> anyhow::Error {
     match err {
+        ureq::Error::StatusCode(403) => anyhow!(
+            "Access denied (HTTP 403). Discord may no longer host this version. Choose another version."
+        ),
+        ureq::Error::StatusCode(404) => anyhow!(
+            "Not found (HTTP 404). Discord may no longer host this version. Choose another version."
+        ),
         ureq::Error::StatusCode(code) => {
             anyhow!("The server returned an error (HTTP {code}). Try again later.")
         }
@@ -115,23 +204,81 @@ pub(crate) fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T> {
     serde_json::from_reader(body.as_reader()).context("Could not read the server response")
 }
 
-/// The Discord version recommended (tested) by Sunbird.
-pub fn fetch_recommended() -> Result<Option<BuildInfo>> {
-    let json: SunbirdDiscordJson = get_json(SUNBIRD_DISCORD_JSON)
-        .context("Could not fetch the Sunbird recommendation (assets.sunbird.tools)")?;
-    let key = crate::paths::Layout::current().platform_key();
-    Ok(json.distros.get(key).map(|d| BuildInfo {
-        version: d.version.clone(),
-        url: d.url.clone(),
-        sha256: d.sha256.clone(),
-        size: d.size,
-        source: BuildSource::Sunbird,
-    }))
+/// Fetches the latest manifest, Sunbird's pins and the manifest delta
+/// versions. Partial failures end up in `VersionCatalog::notices`.
+pub fn fetch_catalog() -> Result<VersionCatalog> {
+    let sunbird = fetch_sunbird_pins();
+    let manifest = fetch_manifest_info();
+
+    let mut catalog = VersionCatalog::default();
+    let mut errors = Vec::new();
+    let mut others: Vec<BuildInfo> = Vec::new();
+
+    match sunbird {
+        Ok((recommended, previous)) => {
+            catalog.recommended = recommended;
+            if let Some(previous) = previous {
+                others.push(previous);
+            }
+        }
+        Err(err) => errors.push(format!("{err:#}")),
+    }
+
+    match manifest {
+        Ok((latest, delta_versions)) => {
+            catalog.latest = Some(latest);
+            for version in delta_versions {
+                others.push(BuildInfo {
+                    version,
+                    sha256: None,
+                    size: None,
+                    source: BuildSource::ManifestDelta,
+                });
+            }
+        }
+        Err(err) => errors.push(format!("{err:#}")),
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    for build in others {
+        if catalog.lookup(&build.version).is_none() && seen.insert(build.version.clone()) {
+            catalog.others.push(build);
+        }
+    }
+
+    if catalog.latest.is_none() && catalog.recommended.is_none() {
+        bail!("Could not get version info. {}", errors.join(" | "));
+    }
+    catalog.notices = errors;
+    Ok(catalog)
 }
 
-/// The latest version in Discord's official manifest.
-pub fn fetch_latest() -> Result<BuildInfo> {
-    let layout = crate::paths::Layout::current();
+fn fetch_sunbird_pins() -> Result<(Option<BuildInfo>, Option<BuildInfo>)> {
+    let json: SunbirdDiscordJson = get_json(SUNBIRD_DISCORD_JSON)
+        .context("Could not fetch the Sunbird recommendation (assets.sunbird.tools)")?;
+    let key = Layout::current().platform_key();
+    let Some(distro) = json.distros.get(key) else {
+        return Ok((None, None));
+    };
+    let recommended = Some(BuildInfo {
+        version: distro.version.clone(),
+        sha256: Some(distro.sha256.clone()),
+        size: (distro.size > 0).then_some(distro.size),
+        source: BuildSource::SunbirdRecommended,
+    });
+    let previous = distro.previous.as_ref().map(|previous| BuildInfo {
+        version: previous.version.clone(),
+        // The pin's URL points at the development channel, while we always
+        // download from the stable channel, so its SHA-256 would not match.
+        sha256: None,
+        size: None,
+        source: BuildSource::SunbirdPrevious,
+    });
+    Ok((recommended, previous))
+}
+
+fn fetch_manifest_info() -> Result<(BuildInfo, Vec<String>)> {
+    let layout = Layout::current();
     let url = format!(
         "{DISCORD_MANIFEST}?platform={}&arch={}&channel=stable",
         layout.manifest_platform(),
@@ -139,22 +286,29 @@ pub fn fetch_latest() -> Result<BuildInfo> {
     );
     let manifest: DiscordManifest =
         get_json(&url).context("Could not get Discord version info (updates.discord.com)")?;
-    let version = manifest
-        .full
-        .host_version
-        .iter()
-        .map(u64::to_string)
-        .collect::<Vec<_>>()
-        .join(".");
-    if manifest.full.url.is_empty() || version.is_empty() {
-        bail!("Discord's server did not return valid version info.");
-    }
-    Ok(BuildInfo {
+    let version = version_string(&manifest.full.host_version)
+        .context("Discord's server did not return valid version info.")?;
+    let latest = BuildInfo {
         version,
-        url: manifest.full.url,
-        sha256: manifest.full.package_sha256,
-        size: manifest.full.package_size,
-        source: BuildSource::DiscordLatest,
+        sha256: Some(manifest.full.package_sha256),
+        size: (manifest.full.package_size > 0).then_some(manifest.full.package_size),
+        source: BuildSource::Latest,
+    };
+    let delta_versions = manifest
+        .deltas
+        .iter()
+        .filter_map(|delta| version_string(&delta.host_version))
+        .collect();
+    Ok((latest, delta_versions))
+}
+
+fn version_string(parts: &[u64]) -> Option<String> {
+    (!parts.is_empty()).then(|| {
+        parts
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(".")
     })
 }
 
@@ -174,7 +328,7 @@ pub fn download_url(
     label: &str,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<u64> {
-    let (size, _) = download_file(url, dest, label, 1.0, progress)?;
+    let (size, _) = download_file(url, dest, label, 1.0, 0, progress)?;
     Ok(size)
 }
 
@@ -184,13 +338,14 @@ fn download_file(
     dest: &Path,
     label: &str,
     fraction_end: f32,
+    known_size: u64,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<(u64, String)> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).context("Could not create the download folder")?;
     }
     let mut body = http_get(url)?;
-    let total = body.content_length().unwrap_or(0);
+    let total = body.content_length().unwrap_or(known_size);
     let mut reader = body.as_reader();
     let file = File::create(dest)
         .with_context(|| format!("Could not create the download file: {}", dest.display()))?;
@@ -357,22 +512,37 @@ pub fn install_build(
     fs::create_dir_all(&work).context("Could not create the working folder")?;
 
     let distro = work.join(format!("full-{}.distro", sanitize_version(&build.version)));
-    let (size, digest) = download_file(&build.url, &distro, "Downloading", 0.75, progress)?;
+    let url = distro_url(paths.layout, &build.version);
+    let (size, digest) = download_file(
+        &url,
+        &distro,
+        "Downloading",
+        0.75,
+        build.size.unwrap_or(0),
+        progress,
+    )?;
 
+    let verified = build.sha256.is_some();
     progress(Progress {
         fraction: 0.77,
-        text: "Verifying file…".into(),
+        text: if verified {
+            "Verifying file…".into()
+        } else {
+            "SHA-256 unknown for this version - skipping verification.".into()
+        },
     });
-    if !digest.eq_ignore_ascii_case(&build.sha256) {
+    if let Some(expected) = &build.sha256
+        && !digest.eq_ignore_ascii_case(expected)
+    {
         let _ = fs::remove_file(&distro);
         bail!("The downloaded file is corrupt (SHA-256 mismatch). Please try again.");
     }
-    let size_warning = (build.size > 0 && size != build.size).then(|| {
-        format!(
-            "Downloaded file size differs from expected: {size} / {} bytes",
-            build.size
-        )
-    });
+    let size_warning = build
+        .size
+        .filter(|expected| *expected > 0 && size != *expected)
+        .map(|expected| {
+            format!("Downloaded file size differs from expected: {size} / {expected} bytes")
+        });
 
     let staging = work.join("staging");
     if staging.exists() {
@@ -387,6 +557,7 @@ pub fn install_build(
     let unpack_warnings = unpack_archive(&distro, &staging, progress)?;
 
     let mut report = install_staged(paths, &staging, &build.version, progress)?;
+    report.verified = verified;
     report.warnings.extend(unpack_warnings);
     if let Some(warning) = size_warning {
         report.warnings.push(warning);
@@ -427,6 +598,7 @@ pub fn install_staged(
                 target,
                 backup,
                 warnings: Vec::new(),
+                verified: false,
             })
         }
         Err(err) => {
@@ -901,6 +1073,67 @@ mod tests {
     }
 
     #[test]
+    fn distro_url_is_built_from_version() {
+        assert_eq!(
+            distro_url_for("win", "x64", "2.0.101652"),
+            "https://stable.dl2.discordapp.net/distro/phoenix/stable/win/x64/2.0.101652/full.distro"
+        );
+        assert_eq!(
+            distro_url_for("linux", "arm64", "2.0.100825"),
+            "https://stable.dl2.discordapp.net/distro/phoenix/stable/linux/arm64/2.0.100825/full.distro"
+        );
+    }
+
+    #[test]
+    fn version_validation() {
+        assert!(is_valid_version("2.0.101321"));
+        assert!(!is_valid_version(""));
+        assert!(!is_valid_version("../evil"));
+        assert!(!is_valid_version("2.0.1 beta"));
+        assert!(!is_valid_version(".2"));
+        assert!(!is_valid_version("2."));
+    }
+
+    #[test]
+    fn default_version_choice_is_newest() {
+        let catalog = VersionCatalog {
+            latest: Some(test_build("2.0.101652", BuildSource::Latest)),
+            recommended: Some(test_build("2.0.101321", BuildSource::SunbirdRecommended)),
+            ..Default::default()
+        };
+        assert_eq!(VersionChoice::default(), VersionChoice::Newest);
+        assert_eq!(
+            VersionChoice::default().selected_version(&catalog, ""),
+            Some("2.0.101652".to_string())
+        );
+        assert_eq!(
+            VersionChoice::Recommended.selected_version(&catalog, ""),
+            Some("2.0.101321".to_string())
+        );
+        assert_eq!(
+            VersionChoice::Known("2.0.100825".into()).selected_version(&catalog, ""),
+            Some("2.0.100825".to_string())
+        );
+        assert_eq!(
+            VersionChoice::Custom.selected_version(&catalog, " 2.0.1 "),
+            Some("2.0.1".to_string())
+        );
+        assert_eq!(
+            VersionChoice::Custom.selected_version(&catalog, "nope/../x"),
+            None
+        );
+    }
+
+    fn test_build(version: &str, source: BuildSource) -> BuildInfo {
+        BuildInfo {
+            version: version.into(),
+            sha256: None,
+            size: None,
+            source,
+        }
+    }
+
+    #[test]
     fn installs_for_every_layout_and_rotates_backups() {
         for layout in [Layout::Windows, Layout::Linux, Layout::Macos] {
             let tmp = TempDir::new("install");
@@ -988,15 +1221,15 @@ mod tests {
         let root = tmp.path().join("home");
         fs::create_dir_all(&root).unwrap();
         let paths = Paths::with_override(root, Layout::current());
-        let build = fetch_recommended()
-            .expect("could not fetch the Sunbird recommendation")
-            .expect("no Sunbird recommendation");
+        let catalog = fetch_catalog().expect("could not fetch version info");
+        let build = catalog.recommended.expect("no Sunbird recommendation");
         let mut last = String::new();
         let report = install_build(&paths, &build, &mut |p| {
             last = p.text;
         })
         .expect("installation failed");
         assert_eq!(report.version, build.version);
+        assert!(report.verified, "the Sunbird pin has a known SHA-256");
         assert!(
             paths.discord_install_path().is_some(),
             "Discord not installed"

@@ -22,6 +22,7 @@ use sunbird::SunbirdStatus;
 const GREEN: Color32 = Color32::from_rgb(72, 194, 106);
 const RED: Color32 = Color32::from_rgb(232, 88, 88);
 const ORANGE: Color32 = Color32::from_rgb(240, 172, 72);
+const YELLOW: Color32 = Color32::from_rgb(232, 200, 80);
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -45,7 +46,7 @@ fn main() -> eframe::Result {
 #[derive(Clone, Debug)]
 enum RemoteInfo {
     Loading,
-    Ok(Option<String>),
+    Ok,
     Err(String),
 }
 
@@ -127,8 +128,11 @@ struct PhoenixHelperApp {
     installed_version: paths::VersionInfo,
     backup_version: Option<String>,
 
-    recommended: RemoteInfo,
-    recommended_rx: Option<Receiver<Result<Option<String>, String>>>,
+    catalog: install::VersionCatalog,
+    catalog_status: RemoteInfo,
+    catalog_rx: Option<Receiver<Result<install::VersionCatalog, String>>>,
+    version_choice: install::VersionChoice,
+    custom_version: String,
 
     health: HealthReport,
 
@@ -141,7 +145,6 @@ struct PhoenixHelperApp {
     log: Vec<String>,
     message: Option<Message>,
 
-    install_latest: bool,
     discord_running: bool,
     show_discord_warning: bool,
 
@@ -163,8 +166,11 @@ impl PhoenixHelperApp {
             discord_date: None,
             installed_version: paths::VersionInfo::default(),
             backup_version: None,
-            recommended: RemoteInfo::Loading,
-            recommended_rx: None,
+            catalog: install::VersionCatalog::default(),
+            catalog_status: RemoteInfo::Loading,
+            catalog_rx: None,
+            version_choice: install::VersionChoice::default(),
+            custom_version: String::new(),
             health: HealthReport::default(),
             job: None,
             progress_visible: false,
@@ -173,7 +179,6 @@ impl PhoenixHelperApp {
             phase: String::new(),
             log: Vec::new(),
             message: None,
-            install_latest: false,
             discord_running: false,
             show_discord_warning: false,
             started: Instant::now(),
@@ -191,7 +196,7 @@ impl PhoenixHelperApp {
             "Install folder: {}",
             app.paths.install_root.display()
         ));
-        app.start_recommended_check(&cc.egui_ctx);
+        app.start_catalog_check(&cc.egui_ctx);
         app
     }
 
@@ -204,10 +209,10 @@ impl PhoenixHelperApp {
     }
 
     fn recommended_version(&self) -> Option<String> {
-        match &self.recommended {
-            RemoteInfo::Ok(Some(version)) => Some(version.clone()),
-            _ => None,
-        }
+        self.catalog
+            .recommended
+            .as_ref()
+            .map(|build| build.version.clone())
     }
 
     fn rescan_health(&mut self) {
@@ -238,18 +243,16 @@ impl PhoenixHelperApp {
     // Background jobs
     // -----------------------------------------------------------------------
 
-    fn start_recommended_check(&mut self, ctx: &egui::Context) {
-        if self.recommended_rx.is_some() {
+    fn start_catalog_check(&mut self, ctx: &egui::Context) {
+        if self.catalog_rx.is_some() {
             return;
         }
-        self.recommended = RemoteInfo::Loading;
+        self.catalog_status = RemoteInfo::Loading;
         let (tx, rx) = mpsc::channel();
-        self.recommended_rx = Some(rx);
+        self.catalog_rx = Some(rx);
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = install::fetch_recommended()
-                .map(|build| build.map(|b| b.version))
-                .map_err(|err| format!("{err:#}"));
+            let result = install::fetch_catalog().map_err(|err| format!("{err:#}"));
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -257,6 +260,14 @@ impl PhoenixHelperApp {
 
     fn begin_install(&mut self, ctx: &egui::Context) {
         if self.job.is_some() {
+            return;
+        }
+        if self
+            .version_choice
+            .selected_version(&self.catalog, &self.custom_version)
+            .is_none()
+        {
+            self.message = Some(Message::err("Choose a valid version first."));
             return;
         }
         if self.discord_running {
@@ -277,14 +288,18 @@ impl PhoenixHelperApp {
             ctx: ctx.clone(),
         };
         let paths = self.paths.clone();
-        let latest = self.install_latest;
-        std::thread::spawn(move || match run_install(&paths, latest, &sender) {
-            Ok(text) => sender.send(Msg::Done { ok: true, text }),
-            Err(err) => sender.send(Msg::Done {
-                ok: false,
-                text: format!("Install failed: {err:#}"),
-            }),
-        });
+        let choice = self.version_choice.clone();
+        let custom = self.custom_version.clone();
+        let catalog = self.catalog.clone();
+        std::thread::spawn(
+            move || match run_install(&paths, choice, custom, catalog, &sender) {
+                Ok(text) => sender.send(Msg::Done { ok: true, text }),
+                Err(err) => sender.send(Msg::Done {
+                    ok: false,
+                    text: format!("Install failed: {err:#}"),
+                }),
+            },
+        );
     }
 
     fn begin_sunbird_install(&mut self, ctx: &egui::Context) {
@@ -352,26 +367,37 @@ impl PhoenixHelperApp {
     }
 
     fn poll_background(&mut self, _ctx: &egui::Context) {
-        // Sunbird recommendation (a separate, short background job)
-        if let Some(rx) = self.recommended_rx.take() {
+        // Version catalog (a separate, short background job)
+        if let Some(rx) = self.catalog_rx.take() {
             match rx.try_recv() {
-                Ok(Ok(Some(version))) => {
-                    self.push_log(format!("Sunbird recommendation: {version}"));
-                    self.recommended = RemoteInfo::Ok(Some(version));
-                    self.rescan_health();
-                }
-                Ok(Ok(None)) => {
-                    self.push_log("No Sunbird recommendation found; using the latest version.");
-                    self.recommended = RemoteInfo::Ok(None);
+                Ok(Ok(catalog)) => {
+                    for notice in &catalog.notices {
+                        self.push_log(format!("Version info warning: {notice}"));
+                    }
+                    if let Some(latest) = &catalog.latest {
+                        self.push_log(format!("Latest stable: {}", latest.version));
+                    }
+                    if let Some(recommended) = &catalog.recommended {
+                        self.push_log(format!("Sunbird recommendation: {}", recommended.version));
+                    }
+                    for other in &catalog.others {
+                        self.push_log(format!(
+                            "Other version: {} ({})",
+                            other.version,
+                            other.source.label()
+                        ));
+                    }
+                    self.catalog = catalog;
+                    self.catalog_status = RemoteInfo::Ok;
                     self.rescan_health();
                 }
                 Ok(Err(err)) => {
-                    self.push_log(format!("Could not fetch Sunbird recommendation: {err}"));
-                    self.recommended = RemoteInfo::Err(err);
+                    self.push_log(format!("Could not fetch version info: {err}"));
+                    self.catalog_status = RemoteInfo::Err(err);
                 }
-                Err(TryRecvError::Empty) => self.recommended_rx = Some(rx),
+                Err(TryRecvError::Empty) => self.catalog_rx = Some(rx),
                 Err(TryRecvError::Disconnected) => {
-                    self.recommended = RemoteInfo::Err("Could not connect.".into());
+                    self.catalog_status = RemoteInfo::Err("Could not connect.".into());
                 }
             }
         }
@@ -461,7 +487,7 @@ impl PhoenixHelperApp {
         if self.started.elapsed().as_secs_f32() < 1.6 {
             ctx.request_repaint();
         }
-        if self.job.is_some() || self.recommended_rx.is_some() {
+        if self.job.is_some() || self.catalog_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
     }
@@ -562,18 +588,16 @@ impl PhoenixHelperApp {
                 status_row(ui, self.fade(1), kind, title, &detail, None);
                 ui.separator();
 
-                // 3) Sunbird recommendation
+                // 3) Version info / Sunbird recommendation
                 let alpha = self.fade(2);
-                match &self.recommended {
+                match &self.catalog_status {
                     RemoteInfo::Loading => {
                         ui.scope(|ui| {
                             ui.set_opacity(alpha);
                             ui.horizontal(|ui| {
                                 ui.add(egui::Spinner::new().size(18.0));
                                 ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new("Checking Sunbird recommendation…").strong(),
-                                    );
+                                    ui.label(RichText::new("Checking version info…").strong());
                                     ui.label(
                                         RichText::new("Waiting for the internet connection.")
                                             .small()
@@ -583,32 +607,34 @@ impl PhoenixHelperApp {
                             });
                         });
                     }
-                    RemoteInfo::Ok(Some(version)) => {
-                        status_row(
-                            ui,
-                            alpha,
-                            StatusKind::Ok,
-                            "Sunbird recommendation ready",
-                            &format!("Sunbird's tested version: {version}"),
-                            None,
-                        );
-                    }
-                    RemoteInfo::Ok(None) => {
-                        status_row(
-                            ui,
-                            alpha,
-                            StatusKind::Warn,
-                            "No Sunbird recommendation",
-                            "The latest version will be used.",
-                            None,
-                        );
-                    }
+                    RemoteInfo::Ok => match &self.catalog.recommended {
+                        Some(build) => {
+                            status_row(
+                                ui,
+                                alpha,
+                                StatusKind::Ok,
+                                "Sunbird recommendation ready",
+                                &format!("Sunbird's tested version: {}", build.version),
+                                None,
+                            );
+                        }
+                        None => {
+                            status_row(
+                                ui,
+                                alpha,
+                                StatusKind::Warn,
+                                "No Sunbird recommendation",
+                                "Pick a version manually below.",
+                                None,
+                            );
+                        }
+                    },
                     RemoteInfo::Err(err) => {
                         status_row(
                             ui,
                             alpha,
                             StatusKind::Err,
-                            "Could not fetch Sunbird recommendation",
+                            "Could not fetch version info",
                             err,
                             None,
                         );
@@ -624,42 +650,103 @@ impl PhoenixHelperApp {
             .corner_radius(12)
             .inner_margin(12)
             .show(ui, |ui| {
-                ui.checkbox(
-                    &mut self.install_latest,
-                    "Install the latest version (untested)",
-                );
-                ui.label(
-                    RichText::new("If unchecked, Sunbird's tested version is installed.")
-                        .small()
-                        .color(ui.visuals().weak_text_color()),
-                );
-                let planned = if self.install_latest {
-                    "Will install: latest version (untested)".to_string()
-                } else {
-                    match &self.recommended {
-                        RemoteInfo::Loading => "Checking which version to install…".to_string(),
-                        _ => match self.recommended_version() {
-                            Some(version) => {
-                                format!("Will install: {version} (Sunbird recommendation)")
-                            }
-                            None => "Will install: latest version (no Sunbird recommendation)"
-                                .to_string(),
-                        },
-                    }
-                };
-                ui.label(RichText::new(planned).small());
-                ui.add_space(4.0);
+                ui.label(RichText::new("Version to install").strong());
 
+                let newest_label = match &self.catalog.latest {
+                    Some(build) => format!("Newest ({})", build.version),
+                    None => "Newest".to_string(),
+                };
+                let recommended_label = match &self.catalog.recommended {
+                    Some(build) => format!("Sunbird recommended ({})", build.version),
+                    None => "Sunbird recommended".to_string(),
+                };
+                ui.radio_value(
+                    &mut self.version_choice,
+                    install::VersionChoice::Newest,
+                    newest_label,
+                );
+                ui.radio_value(
+                    &mut self.version_choice,
+                    install::VersionChoice::Recommended,
+                    recommended_label,
+                );
+                for other in &self.catalog.others {
+                    ui.radio_value(
+                        &mut self.version_choice,
+                        install::VersionChoice::Known(other.version.clone()),
+                        format!("{} ({})", other.version, other.source.label()),
+                    );
+                }
+                ui.radio_value(
+                    &mut self.version_choice,
+                    install::VersionChoice::Custom,
+                    "Custom…",
+                );
+
+                if self.version_choice == install::VersionChoice::Custom {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.custom_version)
+                            .hint_text("2.0.101321")
+                            .desired_width(180.0),
+                    );
+                    if !self.custom_version.trim().is_empty()
+                        && !install::is_valid_version(&self.custom_version)
+                    {
+                        ui.label(
+                            RichText::new("Enter a version like 2.0.101321")
+                                .small()
+                                .color(RED),
+                        );
+                    }
+                }
+
+                let selected = self
+                    .version_choice
+                    .selected_version(&self.catalog, &self.custom_version);
+                let sha_known = selected
+                    .as_deref()
+                    .and_then(|version| self.catalog.lookup(version))
+                    .and_then(|build| build.sha256.as_ref())
+                    .is_some();
+                if let Some(version) = &selected {
+                    if !sha_known {
+                        ui.label(
+                            RichText::new(
+                                "SHA-256 unknown for this version - the download can't be verified",
+                            )
+                            .small()
+                            .color(ORANGE),
+                        );
+                    }
+                    if let Some(recommended) = self.recommended_version()
+                        && health::is_newer(version, &recommended)
+                    {
+                        ui.label(
+                            RichText::new(
+                                "Sunbird may not support this build yet. If Discord crashes, choose the Sunbird recommended version.",
+                            )
+                            .small()
+                            .color(YELLOW),
+                        );
+                    }
+                }
+
+                ui.add_space(4.0);
                 let accent = ui.visuals().selection.bg_fill;
+                let button_text = match &selected {
+                    Some(version) => format!("Download and install {version}"),
+                    None => "Download and install Phoenix".to_string(),
+                };
                 let button = egui::Button::new(
-                    RichText::new("Download and install latest Phoenix")
+                    RichText::new(button_text)
                         .size(17.0)
                         .strong()
                         .color(Color32::WHITE),
                 )
                 .fill(accent)
                 .min_size(Vec2::new(ui.available_width(), 46.0));
-                if ui.add_enabled(self.job.is_none(), button).clicked() {
+                let enabled = self.job.is_none() && selected.is_some();
+                if ui.add_enabled(enabled, button).clicked() {
                     self.begin_install(ctx);
                 }
             });
@@ -880,7 +967,7 @@ impl PhoenixHelperApp {
             self.rescan_health();
         }
         if install_recommended {
-            self.install_latest = false;
+            self.version_choice = install::VersionChoice::Recommended;
             self.begin_install(ctx);
         }
         if reinstall_sunbird {
@@ -965,24 +1052,49 @@ impl eframe::App for PhoenixHelperApp {
 // Install flow running on a worker thread
 // ---------------------------------------------------------------------------
 
-fn run_install(paths: &Paths, latest: bool, sender: &UiSender) -> anyhow::Result<String> {
+fn run_install(
+    paths: &Paths,
+    choice: install::VersionChoice,
+    custom: String,
+    snapshot: install::VersionCatalog,
+    sender: &UiSender,
+) -> anyhow::Result<String> {
     sender.log("Checking version info…");
-    let build = if latest {
-        install::fetch_latest()?
-    } else {
-        match install::fetch_recommended()? {
-            Some(build) => build,
-            None => {
-                sender.log("No Sunbird recommendation; using the latest version.");
-                install::fetch_latest()?
-            }
+    let mut catalog = snapshot;
+    if catalog.latest.is_none() || catalog.recommended.is_none() {
+        match install::fetch_catalog() {
+            Ok(fresh) => catalog = fresh,
+            Err(err) => sender.log(format!("Could not refresh version info: {err:#}")),
         }
+    }
+
+    let version = choice.selected_version(&catalog, &custom).ok_or_else(|| {
+        anyhow::anyhow!(
+            "No version selected. Check your internet connection or enter a version manually."
+        )
+    })?;
+    if !install::is_valid_version(&version) {
+        anyhow::bail!("Invalid version: {version}");
+    }
+
+    let known = catalog.lookup(&version).cloned();
+    let build = install::BuildInfo {
+        version: version.clone(),
+        sha256: known.as_ref().and_then(|b| b.sha256.clone()),
+        size: known.as_ref().and_then(|b| b.size),
+        source: known
+            .as_ref()
+            .map(|b| b.source)
+            .unwrap_or(install::BuildSource::Custom),
     };
     sender.log(format!(
         "Selected version: {} ({})",
         build.version,
         build.source.label()
     ));
+    if build.sha256.is_none() {
+        sender.log("SHA-256 unknown for this version - the download can't be verified.");
+    }
 
     if install::discord_running(paths) {
         anyhow::bail!("Discord is running. Close Discord first.");
@@ -999,10 +1111,25 @@ fn run_install(paths: &Paths, latest: bool, sender: &UiSender) -> anyhow::Result
         sender.log(format!("Old version backed up: {}", backup.display()));
     }
     sender.log(format!("Install folder: {}", report.target.display()));
+    if report.verified {
+        sender.log("SHA-256 verified.");
+    } else {
+        sender.log("Archive structure validated (no SHA-256 available for this version).");
+    }
     for warning in &report.warnings {
         sender.log(format!("Warning: {warning}"));
     }
-    Ok(format!("Discord Phoenix {} installed.", report.version))
+    if report.verified {
+        Ok(format!(
+            "Discord Phoenix {} installed. SHA-256 verified.",
+            report.version
+        ))
+    } else {
+        Ok(format!(
+            "Discord Phoenix {} installed. SHA-256 was not available; archive structure validated.",
+            report.version
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------

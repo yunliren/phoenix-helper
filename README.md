@@ -8,13 +8,20 @@ On startup it checks three things (green check / red x):
 
 1. **Is Sunbird installed?**
 2. **Is Discord Phoenix installed?**
-3. **Sunbird's recommended version** (checked online)
+3. **Version info from Discord and Sunbird** (checked online)
 
 Then, with one click:
 
-- **Download and install latest Phoenix** — by default it installs the version Sunbird tested, verifies it with SHA-256, extracts the brotli archive and installs the contents of `files/`. If "Install the latest version (untested)" is checked, it uses the newest version from Discord's official manifest instead.
+- **Version picker** in the download card:
+  - **Newest** (default) — the latest stable version from Discord's manifest.
+  - **Sunbird recommended** — the build Sunbird has tested.
+  - **Other known versions** — Sunbird's previous pin and versions discovered in the manifest deltas.
+  - **Custom…** — type any version, for example `2.0.101321`.
+- **Download and install <version>** — downloads the chosen build from Discord's stable CDN, verifies SHA-256 when it is known, extracts the brotli archive and installs the contents of `files/`. When the SHA-256 is unknown it warns you, and still validates that the archive decodes and contains `files/` entries before installing.
 - **Open with Sunbird** — launches Sunbird, not Discord.exe directly.
 - **Install Sunbird** — shown when Sunbird is missing.
+
+The selector is filled from Discord's manifest and Sunbird's `discord.json`. If the selected build is newer than Sunbird's recommendation, the app shows a yellow warning. Discord does not host every old build forever: an unavailable version returns HTTP 403/404 and the app explains that in plain English.
 
 The **Problem check** panel:
 
@@ -86,7 +93,7 @@ open target/release/phoenix-helper
 
 1. Open the app. The rows at the top show the current state.
 2. If Sunbird is missing, click **Install Sunbird**.
-3. Click **Download and install latest Phoenix**. Default: the version Sunbird recommends. Check the box if you want to try the newest one.
+3. Pick a version (Newest is selected by default), then click **Download and install <version>**.
 4. A progress bar and spinner are shown while downloading.
 5. When it finishes, click **Open with Sunbird**.
 
@@ -117,7 +124,7 @@ In this mode Sunbird/Discord paths are looked up under that folder and closing t
 cargo test
 ```
 
-11 unit tests cover path logic, tar path safety, backup rotation and all three platform layouts, using temporary folders only.
+14 unit tests cover path logic, tar path safety, backup rotation, all three platform layouts, the version-to-URL builder and the selector's default logic, using temporary folders only.
 
 Real download + extraction + install test (downloads about 200 MB and installs only into a temp folder):
 
@@ -138,4 +145,5 @@ cargo test full_install_from_network -- --ignored
 - The installed Phoenix version is only known when a marker file exists (a Phoenix Helper or Sunbird install record). The version resource of `Discord.exe` is not read on Windows, so the version-mismatch warning is limited before the first install. The UI also shows the version found in the newest backup folder.
 - New Sunbird versions are not checked automatically; the app installs Sunbird when it is missing (on Windows it opens the official installer exe).
 - The Linux and macOS code paths are written and compiled in GitHub Actions, but were not tested by hand on real devices.
+- Old Discord builds may disappear from the CDN (HTTP 403/404); if that happens, choose another version in the picker.
 - There is no settings file; checks run again on every launch.
