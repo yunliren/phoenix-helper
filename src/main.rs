@@ -7,6 +7,7 @@
 mod health;
 mod install;
 mod paths;
+mod shortcut;
 mod sunbird;
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -144,6 +145,7 @@ struct PhoenixHelperApp {
 
     log: Vec<String>,
     message: Option<Message>,
+    launch_check_rx: Option<Receiver<bool>>,
 
     discord_running: bool,
     show_discord_warning: bool,
@@ -179,6 +181,7 @@ impl PhoenixHelperApp {
             phase: String::new(),
             log: Vec::new(),
             message: None,
+            launch_check_rx: None,
             discord_running: false,
             show_discord_warning: false,
             started: Instant::now(),
@@ -353,11 +356,21 @@ impl PhoenixHelperApp {
         });
     }
 
-    fn launch_sunbird(&mut self) {
+    fn launch_sunbird(&mut self, ctx: &egui::Context) {
         match sunbird::launch(&self.paths) {
             Ok(()) => {
-                self.message = Some(Message::ok("Opening Sunbird…"));
+                self.message = Some(Message::ok("Opening Sunbird."));
                 self.push_log("Sunbird launched.");
+                let paths = self.paths.clone();
+                let (tx, rx) = mpsc::channel();
+                self.launch_check_rx = Some(rx);
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(8));
+                    let opened = paths.override_active || install::discord_running(&paths);
+                    let _ = tx.send(opened);
+                    ctx.request_repaint();
+                });
             }
             Err(err) => {
                 self.message = Some(Message::err(format!("Could not open Sunbird: {err:#}")));
@@ -399,6 +412,20 @@ impl PhoenixHelperApp {
                 Err(TryRecvError::Disconnected) => {
                     self.catalog_status = RemoteInfo::Err("Could not connect.".into());
                 }
+            }
+        }
+
+        // Post-launch check: did Discord actually appear?
+        if let Some(rx) = self.launch_check_rx.take() {
+            match rx.try_recv() {
+                Ok(true) => self.push_log("Discord process detected after launching Sunbird."),
+                Ok(false) => {
+                    let text = "Sunbird started but Discord did not open. Is Discord Phoenix installed? Try closing all Discord processes first.";
+                    self.message = Some(Message::err(text));
+                    self.push_log(text);
+                }
+                Err(TryRecvError::Empty) => self.launch_check_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {}
             }
         }
 
@@ -487,7 +514,7 @@ impl PhoenixHelperApp {
         if self.started.elapsed().as_secs_f32() < 1.6 {
             ctx.request_repaint();
         }
-        if self.job.is_some() || self.catalog_rx.is_some() {
+        if self.job.is_some() || self.catalog_rx.is_some() || self.launch_check_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
     }
@@ -521,24 +548,22 @@ impl PhoenixHelperApp {
             .show(ui, |ui| {
                 // 1) Sunbird
                 let installed = self.sunbird.installed;
-                let location = self
-                    .sunbird
-                    .location
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| self.paths.sunbird_exe.display().to_string());
-                let version = self
-                    .sunbird
-                    .version
-                    .as_ref()
-                    .map(|v| format!(" · version {v}"))
-                    .unwrap_or_default();
                 let (kind, title, detail) = if installed {
-                    (
-                        StatusKind::Ok,
-                        "Sunbird is installed",
-                        format!("{location}{version}"),
-                    )
+                    let detail = match (&self.sunbird.version, &self.sunbird.location) {
+                        (Some(version), Some(location)) => {
+                            format!("Version {version} · {}", location.display())
+                        }
+                        (Some(version), None) => {
+                            format!("Version {version} · {}", self.paths.sunbird_exe.display())
+                        }
+                        (None, Some(location)) => {
+                            format!("Version unknown · {}", location.display())
+                        }
+                        (None, None) => {
+                            format!("Version unknown · {}", self.paths.sunbird_exe.display())
+                        }
+                    };
+                    (StatusKind::Ok, "Sunbird is installed", detail)
                 } else {
                     (
                         StatusKind::Err,
@@ -639,6 +664,16 @@ impl PhoenixHelperApp {
                             None,
                         );
                     }
+                }
+                if self.sunbird.installed && self.discord_path.is_none() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Sunbird is installed but Discord Phoenix is not - install Discord Phoenix first.",
+                        )
+                        .small()
+                        .color(ORANGE),
+                    );
                 }
             });
     }
@@ -753,20 +788,22 @@ impl PhoenixHelperApp {
 
         ui.add_space(8.0);
         let sunbird_ok = self.sunbird.installed;
+        let discord_ok = self.discord_path.is_some();
+        let can_open = sunbird_ok && discord_ok;
         ui.horizontal(|ui| {
             let full = ui.available_width();
             let open_width = if sunbird_ok { full } else { (full - 8.0) / 2.0 };
             let open = ui.add_enabled(
-                sunbird_ok,
+                can_open,
                 egui::Button::new("Open with Sunbird").min_size(Vec2::new(open_width, 38.0)),
             );
             let open = if sunbird_ok {
-                open
+                open.on_disabled_hover_text("Install Discord Phoenix first")
             } else {
                 open.on_disabled_hover_text("Install Sunbird first")
             };
             if open.clicked() {
-                self.launch_sunbird();
+                self.launch_sunbird(ctx);
             }
             if !sunbird_ok {
                 let remaining = ui.available_width();
@@ -1106,6 +1143,14 @@ fn run_install(
     };
     let report = install::install_build(paths, &build, &mut progress)?;
     drop(progress);
+
+    match shortcut::refresh(paths) {
+        Ok(Some(path)) => sender.log(format!("Launcher shortcut updated: {}", path.display())),
+        Ok(None) => {}
+        Err(err) => sender.log(format!(
+            "Warning: could not create the Discord Phoenix shortcut: {err:#}"
+        )),
+    }
 
     if let Some(backup) = &report.backup {
         sender.log(format!("Old version backed up: {}", backup.display()));

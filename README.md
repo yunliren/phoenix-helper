@@ -23,6 +23,8 @@ Then, with one click:
 
 The selector is filled from Discord's manifest and Sunbird's `discord.json`. If the selected build is newer than Sunbird's recommendation, the app shows a yellow warning. Discord does not host every old build forever: an unavailable version returns HTTP 403/404 and the app explains that in plain English.
 
+**Open with Sunbird** is only enabled when both Sunbird and Discord Phoenix are installed. After a successful Phoenix install the app refreshes a "Discord Phoenix" launcher: a Start Menu shortcut on Windows (pointing to Sunbird when it is installed, otherwise to `Discord.exe`) and a `.desktop` entry on Linux. macOS is skipped because Sunbird adds its own. If Sunbird starts but no Discord process appears within about 8 seconds, the app shows a short error.
+
 The **Problem check** panel:
 
 - Explains and resets Sunbird safe mode (`unclean-starts` >= 2).
@@ -124,7 +126,7 @@ In this mode Sunbird/Discord paths are looked up under that folder and closing t
 cargo test
 ```
 
-14 unit tests cover path logic, tar path safety, backup rotation, all three platform layouts, the version-to-URL builder and the selector's default logic, using temporary folders only.
+19 unit tests cover path logic, tar path safety, backup rotation, all three platform layouts, the version-to-URL builder, the selector's default logic and launcher shortcut decisions, using temporary folders only.
 
 Real download + extraction + install test (downloads about 200 MB and installs only into a temp folder):
 
