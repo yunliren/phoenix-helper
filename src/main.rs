@@ -1,0 +1,1060 @@
+//! Phoenix Helper: a simple single-window helper for Discord Phoenix + Sunbird.
+//!
+//! The interface is built entirely from stock eframe/egui widgets.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod health;
+mod install;
+mod paths;
+mod sunbird;
+
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use egui::{Color32, Id, RichText, Ui, Vec2};
+
+use health::HealthReport;
+use paths::Paths;
+use sunbird::SunbirdStatus;
+
+const GREEN: Color32 = Color32::from_rgb(72, 194, 106);
+const RED: Color32 = Color32::from_rgb(232, 88, 88);
+const ORANGE: Color32 = Color32::from_rgb(240, 172, 72);
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([560.0, 780.0])
+            .with_min_inner_size([460.0, 560.0])
+            .with_title("Phoenix Helper"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Phoenix Helper",
+        options,
+        Box::new(|cc| Ok(Box::new(PhoenixHelperApp::new(cc)))),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Uygulama durumu
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+enum RemoteInfo {
+    Loading,
+    Ok(Option<String>),
+    Err(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MessageKind {
+    Ok,
+    Warn,
+    Err,
+}
+
+#[derive(Clone, Debug)]
+struct Message {
+    kind: MessageKind,
+    text: String,
+}
+
+impl Message {
+    fn ok(text: impl Into<String>) -> Self {
+        Self {
+            kind: MessageKind::Ok,
+            text: text.into(),
+        }
+    }
+    fn warn(text: impl Into<String>) -> Self {
+        Self {
+            kind: MessageKind::Warn,
+            text: text.into(),
+        }
+    }
+    fn err(text: impl Into<String>) -> Self {
+        Self {
+            kind: MessageKind::Err,
+            text: text.into(),
+        }
+    }
+    fn color(&self) -> Color32 {
+        match self.kind {
+            MessageKind::Ok => GREEN,
+            MessageKind::Warn => ORANGE,
+            MessageKind::Err => RED,
+        }
+    }
+}
+
+struct Job {
+    rx: Receiver<Msg>,
+}
+
+enum Msg {
+    Log(String),
+    Progress(install::Progress),
+    Done { ok: bool, text: String },
+    QuitDone(Result<(), String>),
+}
+
+#[derive(Clone)]
+struct UiSender {
+    tx: mpsc::Sender<Msg>,
+    ctx: egui::Context,
+}
+
+impl UiSender {
+    fn send(&self, msg: Msg) {
+        let _ = self.tx.send(msg);
+        self.ctx.request_repaint();
+    }
+
+    fn log(&self, text: impl Into<String>) {
+        self.send(Msg::Log(text.into()));
+    }
+}
+
+struct PhoenixHelperApp {
+    paths: Paths,
+
+    sunbird: SunbirdStatus,
+    discord_path: Option<std::path::PathBuf>,
+    discord_date: Option<String>,
+    installed_version: paths::VersionInfo,
+    backup_version: Option<String>,
+
+    recommended: RemoteInfo,
+    recommended_rx: Option<Receiver<Result<Option<String>, String>>>,
+
+    health: HealthReport,
+
+    job: Option<Job>,
+    progress_visible: bool,
+    progress_shown: f32,
+    progress_target: f32,
+    phase: String,
+
+    log: Vec<String>,
+    message: Option<Message>,
+
+    install_latest: bool,
+    discord_running: bool,
+    show_discord_warning: bool,
+
+    started: Instant,
+}
+
+impl PhoenixHelperApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        cc.egui_ctx.all_styles_mut(|style| {
+            style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+            style.spacing.button_padding = egui::vec2(10.0, 6.0);
+        });
+
+        let paths = Paths::detect();
+        let mut app = Self {
+            paths,
+            sunbird: SunbirdStatus::default(),
+            discord_path: None,
+            discord_date: None,
+            installed_version: paths::VersionInfo::default(),
+            backup_version: None,
+            recommended: RemoteInfo::Loading,
+            recommended_rx: None,
+            health: HealthReport::default(),
+            job: None,
+            progress_visible: false,
+            progress_shown: 0.0,
+            progress_target: 0.0,
+            phase: String::new(),
+            log: Vec::new(),
+            message: None,
+            install_latest: false,
+            discord_running: false,
+            show_discord_warning: false,
+            started: Instant::now(),
+        };
+
+        app.refresh_local();
+        app.rescan_health();
+        app.discord_running = install::discord_running(&app.paths);
+        app.push_log(format!(
+            "Phoenix Helper started ({} / {}).",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
+        app.push_log(format!(
+            "Install folder: {}",
+            app.paths.install_root.display()
+        ));
+        app.start_recommended_check(&cc.egui_ctx);
+        app
+    }
+
+    fn refresh_local(&mut self) {
+        self.sunbird = sunbird::detect(&self.paths);
+        self.discord_path = self.paths.discord_install_path();
+        self.discord_date = paths::format_mtime(&self.paths.app_dir());
+        self.installed_version = self.paths.installed_version();
+        self.backup_version = self.paths.newest_backup_version().map(|(v, _)| v);
+    }
+
+    fn recommended_version(&self) -> Option<String> {
+        match &self.recommended {
+            RemoteInfo::Ok(Some(version)) => Some(version.clone()),
+            _ => None,
+        }
+    }
+
+    fn rescan_health(&mut self) {
+        let recommended = self.recommended_version();
+        self.health = health::scan(&self.paths, recommended.as_deref());
+    }
+
+    fn push_log(&mut self, text: impl Into<String>) {
+        let secs = self.started.elapsed().as_secs();
+        self.log.push(format!(
+            "[{:02}:{:02}] {}",
+            secs / 60,
+            secs % 60,
+            text.into()
+        ));
+        if self.log.len() > 500 {
+            self.log.drain(0..100);
+        }
+    }
+
+    fn fade(&self, index: usize) -> f32 {
+        let t = self.started.elapsed().as_secs_f32() - index as f32 * 0.1;
+        let t = (t / 0.35).clamp(0.0, 1.0);
+        egui::emath::easing::cubic_out(t)
+    }
+
+    // -----------------------------------------------------------------------
+    // Background jobs
+    // -----------------------------------------------------------------------
+
+    fn start_recommended_check(&mut self, ctx: &egui::Context) {
+        if self.recommended_rx.is_some() {
+            return;
+        }
+        self.recommended = RemoteInfo::Loading;
+        let (tx, rx) = mpsc::channel();
+        self.recommended_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = install::fetch_recommended()
+                .map(|build| build.map(|b| b.version))
+                .map_err(|err| format!("{err:#}"));
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn begin_install(&mut self, ctx: &egui::Context) {
+        if self.job.is_some() {
+            return;
+        }
+        if self.discord_running {
+            self.show_discord_warning = true;
+            return;
+        }
+        self.show_discord_warning = false;
+        self.message = None;
+        self.progress_visible = true;
+        self.progress_shown = 0.0;
+        self.progress_target = 0.0;
+        self.phase = "Preparing…".into();
+
+        let (tx, rx) = mpsc::channel();
+        self.job = Some(Job { rx });
+        let sender = UiSender {
+            tx,
+            ctx: ctx.clone(),
+        };
+        let paths = self.paths.clone();
+        let latest = self.install_latest;
+        std::thread::spawn(move || match run_install(&paths, latest, &sender) {
+            Ok(text) => sender.send(Msg::Done { ok: true, text }),
+            Err(err) => sender.send(Msg::Done {
+                ok: false,
+                text: format!("Install failed: {err:#}"),
+            }),
+        });
+    }
+
+    fn begin_sunbird_install(&mut self, ctx: &egui::Context) {
+        if self.job.is_some() {
+            return;
+        }
+        self.message = None;
+        self.progress_visible = true;
+        self.progress_shown = 0.0;
+        self.progress_target = 0.0;
+        self.phase = "Preparing Sunbird…".into();
+
+        let (tx, rx) = mpsc::channel();
+        self.job = Some(Job { rx });
+        let sender = UiSender {
+            tx,
+            ctx: ctx.clone(),
+        };
+        let paths = self.paths.clone();
+        std::thread::spawn(move || {
+            let mut progress = {
+                let sender = sender.clone();
+                move |p: install::Progress| sender.send(Msg::Progress(p))
+            };
+            let result = sunbird::install(&paths, &mut progress);
+            drop(progress);
+            match result {
+                Ok(text) => sender.send(Msg::Done { ok: true, text }),
+                Err(err) => sender.send(Msg::Done {
+                    ok: false,
+                    text: format!("Could not install Sunbird: {err:#}"),
+                }),
+            }
+        });
+    }
+
+    fn begin_quit_discord(&mut self, ctx: &egui::Context) {
+        if self.job.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.job = Some(Job { rx });
+        let sender = UiSender {
+            tx,
+            ctx: ctx.clone(),
+        };
+        let paths = self.paths.clone();
+        std::thread::spawn(move || {
+            let result = install::ask_discord_to_quit(&paths).map_err(|err| format!("{err:#}"));
+            sender.send(Msg::QuitDone(result));
+        });
+    }
+
+    fn launch_sunbird(&mut self) {
+        match sunbird::launch(&self.paths) {
+            Ok(()) => {
+                self.message = Some(Message::ok("Opening Sunbird…"));
+                self.push_log("Sunbird launched.");
+            }
+            Err(err) => {
+                self.message = Some(Message::err(format!("Could not open Sunbird: {err:#}")));
+                self.push_log(format!("Could not open Sunbird: {err:#}"));
+            }
+        }
+    }
+
+    fn poll_background(&mut self, _ctx: &egui::Context) {
+        // Sunbird recommendation (a separate, short background job)
+        if let Some(rx) = self.recommended_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(Some(version))) => {
+                    self.push_log(format!("Sunbird recommendation: {version}"));
+                    self.recommended = RemoteInfo::Ok(Some(version));
+                    self.rescan_health();
+                }
+                Ok(Ok(None)) => {
+                    self.push_log("No Sunbird recommendation found; using the latest version.");
+                    self.recommended = RemoteInfo::Ok(None);
+                    self.rescan_health();
+                }
+                Ok(Err(err)) => {
+                    self.push_log(format!("Could not fetch Sunbird recommendation: {err}"));
+                    self.recommended = RemoteInfo::Err(err);
+                }
+                Err(TryRecvError::Empty) => self.recommended_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {
+                    self.recommended = RemoteInfo::Err("Could not connect.".into());
+                }
+            }
+        }
+
+        // Main job (install / Sunbird / closing Discord)
+        let Some(job) = self.job.take() else {
+            return;
+        };
+        let mut finished = false;
+        let mut saw_terminal = false;
+        loop {
+            match job.rx.try_recv() {
+                Ok(msg) => {
+                    let is_terminal = matches!(msg, Msg::Done { .. } | Msg::QuitDone(_));
+                    self.handle_msg(msg);
+                    if is_terminal {
+                        saw_terminal = true;
+                        finished = true;
+                        break;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        if !finished {
+            self.job = Some(job);
+        } else if !saw_terminal {
+            self.message = Some(Message::err(
+                "The job stopped unexpectedly. Check the log for details.",
+            ));
+            self.push_log("The job stopped unexpectedly (channel closed).");
+        }
+    }
+
+    fn handle_msg(&mut self, msg: Msg) {
+        match msg {
+            Msg::Log(text) => self.push_log(text),
+            Msg::Progress(progress) => {
+                self.progress_visible = true;
+                self.progress_target = progress.fraction.clamp(0.0, 1.0);
+                self.phase = progress.text;
+            }
+            Msg::Done { ok, text } => {
+                self.progress_visible = true;
+                if ok {
+                    self.progress_target = 1.0;
+                    self.phase = "Completed".into();
+                    self.message = Some(Message::ok(text.clone()));
+                    self.show_discord_warning = false;
+                } else {
+                    self.progress_target = self.progress_target.min(0.99);
+                    self.phase = "Error".into();
+                    self.message = Some(Message::err(text.clone()));
+                    if text.contains("Discord is running") {
+                        self.discord_running = true;
+                        self.show_discord_warning = true;
+                    }
+                }
+                self.push_log(text);
+                self.refresh_local();
+                self.rescan_health();
+                self.discord_running = install::discord_running(&self.paths);
+            }
+            Msg::QuitDone(result) => match result {
+                Ok(()) => {
+                    self.message = Some(Message::warn(
+                        "Sent a close request to Discord. Try installing again in a few seconds.",
+                    ));
+                    self.push_log("Sent a close request to Discord.");
+                    self.discord_running = install::discord_running(&self.paths);
+                }
+                Err(err) => {
+                    self.message = Some(Message::err(format!("Could not close Discord: {err}")));
+                    self.push_log(format!("Could not close Discord: {err}"));
+                }
+            },
+        }
+    }
+
+    fn tick_animations(&mut self, ctx: &egui::Context) {
+        self.progress_shown =
+            ctx.animate_value_with_time(Id::unique("progress-value"), self.progress_target, 0.3);
+        if self.started.elapsed().as_secs_f32() < 1.6 {
+            ctx.request_repaint();
+        }
+        if self.job.is_some() || self.recommended_rx.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // UI sections
+    // -----------------------------------------------------------------------
+
+    fn header(&self, ui: &mut Ui) {
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Phoenix Helper").size(30.0).strong());
+            ui.label(
+                RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                    .small()
+                    .color(ui.visuals().weak_text_color()),
+            );
+        });
+        ui.label(
+            RichText::new("A simple helper for Discord Phoenix + Sunbird")
+                .color(ui.visuals().weak_text_color()),
+        );
+        ui.add_space(6.0);
+    }
+
+    fn status_section(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        egui::Frame::new()
+            .fill(ui.visuals().faint_bg_color)
+            .corner_radius(12)
+            .inner_margin(12)
+            .show(ui, |ui| {
+                // 1) Sunbird
+                let installed = self.sunbird.installed;
+                let location = self
+                    .sunbird
+                    .location
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| self.paths.sunbird_exe.display().to_string());
+                let version = self
+                    .sunbird
+                    .version
+                    .as_ref()
+                    .map(|v| format!(" · version {v}"))
+                    .unwrap_or_default();
+                let (kind, title, detail) = if installed {
+                    (
+                        StatusKind::Ok,
+                        "Sunbird is installed",
+                        format!("{location}{version}"),
+                    )
+                } else {
+                    (
+                        StatusKind::Err,
+                        "Sunbird is not installed",
+                        "Plugins cannot work without Sunbird.".to_string(),
+                    )
+                };
+                let action = if installed {
+                    None
+                } else {
+                    Some("Install Sunbird")
+                };
+                if status_row(ui, self.fade(0), kind, title, &detail, action) {
+                    self.begin_sunbird_install(ctx);
+                }
+                ui.separator();
+
+                // 2) Discord Phoenix
+                let installed = self.discord_path.is_some();
+                let (kind, title, detail) = if installed {
+                    let version = match (&self.installed_version.version, &self.backup_version) {
+                        (Some(v), _) => format!(
+                            "Version {v} ({})",
+                            self.installed_version.source.as_deref().unwrap_or("record")
+                        ),
+                        (None, Some(backup)) => {
+                            format!("Version unknown (last backup: {backup})")
+                        }
+                        (None, None) => "Version unknown".to_string(),
+                    };
+                    (
+                        StatusKind::Ok,
+                        "Discord Phoenix is installed",
+                        format!(
+                            "{version} · {} · Last modified: {}",
+                            self.paths.app_dir().display(),
+                            self.discord_date.as_deref().unwrap_or("unknown")
+                        ),
+                    )
+                } else {
+                    (
+                        StatusKind::Err,
+                        "Discord Phoenix is not installed",
+                        "Use the big button below to install it.".to_string(),
+                    )
+                };
+                status_row(ui, self.fade(1), kind, title, &detail, None);
+                ui.separator();
+
+                // 3) Sunbird recommendation
+                let alpha = self.fade(2);
+                match &self.recommended {
+                    RemoteInfo::Loading => {
+                        ui.scope(|ui| {
+                            ui.set_opacity(alpha);
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Spinner::new().size(18.0));
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("Checking Sunbird recommendation…").strong(),
+                                    );
+                                    ui.label(
+                                        RichText::new("Waiting for the internet connection.")
+                                            .small()
+                                            .color(ui.visuals().weak_text_color()),
+                                    );
+                                });
+                            });
+                        });
+                    }
+                    RemoteInfo::Ok(Some(version)) => {
+                        status_row(
+                            ui,
+                            alpha,
+                            StatusKind::Ok,
+                            "Sunbird recommendation ready",
+                            &format!("Sunbird's tested version: {version}"),
+                            None,
+                        );
+                    }
+                    RemoteInfo::Ok(None) => {
+                        status_row(
+                            ui,
+                            alpha,
+                            StatusKind::Warn,
+                            "No Sunbird recommendation",
+                            "The latest version will be used.",
+                            None,
+                        );
+                    }
+                    RemoteInfo::Err(err) => {
+                        status_row(
+                            ui,
+                            alpha,
+                            StatusKind::Err,
+                            "Could not fetch Sunbird recommendation",
+                            err,
+                            None,
+                        );
+                    }
+                }
+            });
+    }
+
+    fn actions_section(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        ui.add_space(10.0);
+        egui::Frame::new()
+            .fill(ui.visuals().faint_bg_color)
+            .corner_radius(12)
+            .inner_margin(12)
+            .show(ui, |ui| {
+                ui.checkbox(
+                    &mut self.install_latest,
+                    "Install the latest version (untested)",
+                );
+                ui.label(
+                    RichText::new("If unchecked, Sunbird's tested version is installed.")
+                        .small()
+                        .color(ui.visuals().weak_text_color()),
+                );
+                let planned = if self.install_latest {
+                    "Will install: latest version (untested)".to_string()
+                } else {
+                    match &self.recommended {
+                        RemoteInfo::Loading => "Checking which version to install…".to_string(),
+                        _ => match self.recommended_version() {
+                            Some(version) => {
+                                format!("Will install: {version} (Sunbird recommendation)")
+                            }
+                            None => "Will install: latest version (no Sunbird recommendation)"
+                                .to_string(),
+                        },
+                    }
+                };
+                ui.label(RichText::new(planned).small());
+                ui.add_space(4.0);
+
+                let accent = ui.visuals().selection.bg_fill;
+                let button = egui::Button::new(
+                    RichText::new("Download and install latest Phoenix")
+                        .size(17.0)
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(accent)
+                .min_size(Vec2::new(ui.available_width(), 46.0));
+                if ui.add_enabled(self.job.is_none(), button).clicked() {
+                    self.begin_install(ctx);
+                }
+            });
+
+        ui.add_space(8.0);
+        let sunbird_ok = self.sunbird.installed;
+        ui.horizontal(|ui| {
+            let full = ui.available_width();
+            let open_width = if sunbird_ok { full } else { (full - 8.0) / 2.0 };
+            let open = ui.add_enabled(
+                sunbird_ok,
+                egui::Button::new("Open with Sunbird").min_size(Vec2::new(open_width, 38.0)),
+            );
+            let open = if sunbird_ok {
+                open
+            } else {
+                open.on_disabled_hover_text("Install Sunbird first")
+            };
+            if open.clicked() {
+                self.launch_sunbird();
+            }
+            if !sunbird_ok {
+                let remaining = ui.available_width();
+                if ui
+                    .add(egui::Button::new("Install Sunbird").min_size(Vec2::new(remaining, 38.0)))
+                    .clicked()
+                {
+                    self.begin_sunbird_install(ctx);
+                }
+            }
+        });
+    }
+
+    fn discord_warning(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        if !(self.show_discord_warning || self.discord_running) {
+            return;
+        }
+        ui.add_space(8.0);
+        let alpha = ctx.animate_bool_with_time(Id::unique("discord-warning"), true, 0.25);
+        egui::Frame::new()
+            .fill(ORANGE.gamma_multiply(0.12 * alpha))
+            .stroke(egui::Stroke::new(1.0, ORANGE.gamma_multiply(0.6 * alpha)))
+            .corner_radius(10)
+            .inner_margin(10)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Discord is running, close it first")
+                        .strong()
+                        .color(ORANGE),
+                );
+                ui.label("Discord must be closed for the install to be correct.");
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(self.job.is_none(), egui::Button::new("Close"))
+                        .clicked()
+                    {
+                        self.begin_quit_discord(ctx);
+                    }
+                    if ui.small_button("Check again").clicked() {
+                        self.discord_running = install::discord_running(&self.paths);
+                        if !self.discord_running {
+                            self.show_discord_warning = false;
+                            self.message = Some(Message::ok("Discord looks closed."));
+                        }
+                    }
+                });
+            });
+    }
+
+    fn progress_section(&mut self, ui: &mut Ui) {
+        if !self.progress_visible {
+            return;
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if self.job.is_some() {
+                ui.add(egui::Spinner::new().size(16.0));
+            }
+            ui.label(RichText::new(self.phase.as_str()).strong());
+        });
+        ui.add(
+            egui::ProgressBar::new(self.progress_shown)
+                .animate(true)
+                .show_percentage(),
+        );
+    }
+
+    fn message_section(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let Some(message) = self.message.clone() else {
+            return;
+        };
+        ui.add_space(8.0);
+        let alpha = ctx.animate_bool_with_time(Id::unique("message-banner"), true, 0.25);
+        let color = message.color();
+        egui::Frame::new()
+            .fill(color.gamma_multiply(0.14 * alpha))
+            .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.55 * alpha)))
+            .corner_radius(10)
+            .inner_margin(10)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(message.text.as_str()).color(color));
+                    if ui.small_button("Close").clicked() {
+                        self.message = None;
+                    }
+                });
+            });
+    }
+
+    fn health_section(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        ui.add_space(10.0);
+        let mut refresh = false;
+        let mut reset = false;
+        let mut install_recommended = false;
+        let mut reinstall_sunbird = false;
+
+        egui::CollapsingHeader::new(RichText::new("Problem check").strong())
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.small_button("Refresh").clicked() {
+                        refresh = true;
+                    }
+                    ui.label(
+                        RichText::new("Checks your install and repairs it with one click.")
+                            .small()
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                });
+
+                let health = self.health.clone();
+                let canonical_app = self.paths.app_dir();
+                let mut issues = 0usize;
+
+                if let Some(crashes) = health.safe_mode_crashes.filter(|n| *n >= 2) {
+                    issues += 1;
+                    ui.label(
+                        RichText::new(format!(
+                            "Sunbird is in safe mode: {crashes} crashes in a row, plugins are off."
+                        ))
+                        .color(ORANGE),
+                    );
+                    if ui.button("Reset").clicked() {
+                        reset = true;
+                    }
+                }
+
+                if health.version_newer_than_recommended {
+                    issues += 1;
+                    ui.label(
+                        RichText::new(format!(
+                            "Installed version ({}) is newer than Sunbird's recommended version ({}). Plugins may crash.",
+                            health.installed_version.as_deref().unwrap_or("?"),
+                            health.recommended_version.as_deref().unwrap_or("?")
+                        ))
+                        .color(ORANGE),
+                    );
+                    if ui.button("Install recommended version").clicked() {
+                        install_recommended = true;
+                    }
+                }
+
+                if !health.multiple_installs.is_empty() {
+                    issues += 1;
+                    ui.label(
+                        RichText::new("Multiple Discord Phoenix installs found:")
+                            .color(ORANGE),
+                    );
+                    for path in &health.multiple_installs {
+                        ui.monospace(path.display().to_string());
+                    }
+                    ui.label(format!(
+                        "Sunbird uses this folder: {}",
+                        canonical_app.display()
+                    ));
+                }
+
+                if health.plugins_disabled {
+                    issues += 1;
+                    ui.label(format!(
+                        "Plugins appear to be disabled, you can enable them in Settings > Sunbird ({} plugin files found).",
+                        health.plugin_files
+                    ));
+                }
+
+                if issues == 0 {
+                    ui.label(RichText::new("No problems found.").color(GREEN));
+                }
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("If Sunbird misbehaves:")
+                            .small()
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                    if ui.small_button("Reinstall Sunbird").clicked() {
+                        reinstall_sunbird = true;
+                    }
+                });
+            });
+
+        if refresh {
+            self.rescan_health();
+            self.push_log("Problem check refreshed.");
+        }
+        if reset {
+            match health::reset_safe_mode(&self.paths) {
+                Ok(()) => {
+                    self.message = Some(Message::ok("Safe-mode counter reset."));
+                    self.push_log("unclean-starts reset.");
+                }
+                Err(err) => {
+                    self.message = Some(Message::err(format!("{err:#}")));
+                    self.push_log(format!("Reset failed: {err:#}"));
+                }
+            }
+            self.rescan_health();
+        }
+        if install_recommended {
+            self.install_latest = false;
+            self.begin_install(ctx);
+        }
+        if reinstall_sunbird {
+            self.begin_sunbird_install(ctx);
+        }
+    }
+
+    fn log_section(&mut self, ui: &mut Ui) {
+        ui.add_space(6.0);
+        egui::CollapsingHeader::new("Details (log)")
+            .default_open(false)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(160.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        if self.log.is_empty() {
+                            ui.label(RichText::new("No entries yet.").weak());
+                        }
+                        for line in &self.log {
+                            ui.label(RichText::new(line).monospace().small());
+                        }
+                    });
+                if ui.small_button("Clear").clicked() {
+                    self.log.clear();
+                }
+            });
+    }
+
+    fn footer(&self, ui: &mut Ui) {
+        ui.add_space(10.0);
+        ui.separator();
+        ui.label(
+            RichText::new(format!(
+                "Install folder: {}",
+                self.paths.install_root.display()
+            ))
+            .small()
+            .color(ui.visuals().weak_text_color()),
+        );
+        if self.paths.override_active {
+            ui.label(
+                RichText::new("Test mode: PHOENIX_HELPER_HOME is active")
+                    .small()
+                    .color(ORANGE),
+            );
+        }
+        ui.label(
+            RichText::new("Phoenix Helper · runs locally, no settings needed")
+                .small()
+                .color(ui.visuals().weak_text_color()),
+        );
+    }
+}
+
+impl eframe::App for PhoenixHelperApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll_background(&ctx);
+        self.tick_animations(&ctx);
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    self.header(ui);
+                    self.status_section(ui, &ctx);
+                    self.actions_section(ui, &ctx);
+                    self.discord_warning(ui, &ctx);
+                    self.progress_section(ui);
+                    self.message_section(ui, &ctx);
+                    self.health_section(ui, &ctx);
+                    self.log_section(ui);
+                    self.footer(ui);
+                    ui.add_space(8.0);
+                });
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Install flow running on a worker thread
+// ---------------------------------------------------------------------------
+
+fn run_install(paths: &Paths, latest: bool, sender: &UiSender) -> anyhow::Result<String> {
+    sender.log("Checking version info…");
+    let build = if latest {
+        install::fetch_latest()?
+    } else {
+        match install::fetch_recommended()? {
+            Some(build) => build,
+            None => {
+                sender.log("No Sunbird recommendation; using the latest version.");
+                install::fetch_latest()?
+            }
+        }
+    };
+    sender.log(format!(
+        "Selected version: {} ({})",
+        build.version,
+        build.source.label()
+    ));
+
+    if install::discord_running(paths) {
+        anyhow::bail!("Discord is running. Close Discord first.");
+    }
+
+    let mut progress = {
+        let sender = sender.clone();
+        move |p: install::Progress| sender.send(Msg::Progress(p))
+    };
+    let report = install::install_build(paths, &build, &mut progress)?;
+    drop(progress);
+
+    if let Some(backup) = &report.backup {
+        sender.log(format!("Old version backed up: {}", backup.display()));
+    }
+    sender.log(format!("Install folder: {}", report.target.display()));
+    for warning in &report.warnings {
+        sender.log(format!("Warning: {warning}"));
+    }
+    Ok(format!("Discord Phoenix {} installed.", report.version))
+}
+
+// ---------------------------------------------------------------------------
+// Small UI helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum StatusKind {
+    Ok,
+    Warn,
+    Err,
+}
+
+impl StatusKind {
+    fn symbol(self) -> (&'static str, Color32) {
+        match self {
+            Self::Ok => ("✔", GREEN),
+            Self::Warn => ("!", ORANGE),
+            Self::Err => ("✖", RED),
+        }
+    }
+}
+
+/// Draws a status row; returns `true` if its button was clicked.
+fn status_row(
+    ui: &mut Ui,
+    alpha: f32,
+    kind: StatusKind,
+    title: &str,
+    detail: &str,
+    action: Option<&str>,
+) -> bool {
+    let mut clicked = false;
+    ui.scope(|ui| {
+        ui.set_opacity(alpha);
+        ui.horizontal(|ui| {
+            let (symbol, color) = kind.symbol();
+            ui.label(RichText::new(symbol).size(20.0).strong().color(color));
+            ui.vertical(|ui| {
+                ui.label(RichText::new(title).strong());
+                if !detail.is_empty() {
+                    ui.label(
+                        RichText::new(detail)
+                            .small()
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                }
+                if let Some(label) = action {
+                    clicked |= ui.small_button(label).clicked();
+                }
+            });
+        });
+    });
+    clicked
+}

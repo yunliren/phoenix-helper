@@ -1,0 +1,6 @@
+# Static MSVC CRT: the exe runs without any extra DLL (Windows 10/11).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

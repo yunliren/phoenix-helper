@@ -1,0 +1,141 @@
+# Phoenix Helper
+
+A simple single-window helper for Discord Phoenix (Discord's Rust desktop client) and the [Sunbird](https://github.com/sunbird-tools/sunbird) client mod. English UI, no settings maze.
+
+## What it does
+
+On startup it checks three things (green check / red x):
+
+1. **Is Sunbird installed?**
+2. **Is Discord Phoenix installed?**
+3. **Sunbird's recommended version** (checked online)
+
+Then, with one click:
+
+- **Download and install latest Phoenix** — by default it installs the version Sunbird tested, verifies it with SHA-256, extracts the brotli archive and installs the contents of `files/`. If "Install the latest version (untested)" is checked, it uses the newest version from Discord's official manifest instead.
+- **Open with Sunbird** — launches Sunbird, not Discord.exe directly.
+- **Install Sunbird** — shown when Sunbird is missing.
+
+The **Problem check** panel:
+
+- Explains and resets Sunbird safe mode (`unclean-starts` >= 2).
+- Warns when the installed Phoenix version is newer than Sunbird's recommendation and installs the recommended version.
+- Lists multiple Discord Phoenix installs and says which one Sunbird uses.
+- Reports when `plugins.json` has an empty `enabled` list but plugin files exist.
+
+If Discord is running during an install, the app says **"Discord is running, close it first"**. The **Close** button sends Discord a polite close request (on Windows `taskkill /IM Discord.exe`, without `/F`).
+
+## Build
+
+Requirements: current Rust stable (this project was built with Rust 1.97.1).
+
+```powershell
+cargo build --release
+```
+
+Output:
+
+- Windows: `target\release\phoenix-helper.exe`
+- Linux/macOS: `target/release/phoenix-helper`
+
+Release profile: `lto = "fat"`, `codegen-units = 1`, `opt-level = "s"`, `strip = true`.
+
+The Windows exe is built with the **static CRT** (`target-feature=+crt-static` in `.cargo/config.toml`), so it runs on Windows 10/11 without the Visual C++ Redistributable.
+
+## Run
+
+Windows: double-click the exe. While developing:
+
+```powershell
+cargo run --release
+```
+
+### Linux (exact commands)
+
+Standard desktop libraries are required (X11/Wayland). Example for Ubuntu/Debian:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y \
+  libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
+  libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+  libgl1-mesa-dev pkg-config
+cargo build --release
+./target/release/phoenix-helper
+```
+
+On Fedora:
+
+```bash
+sudo dnf install libX11-devel libxkbcommon-devel wayland-devel mesa-libGL-devel
+cargo build --release
+./target/release/phoenix-helper
+```
+
+### macOS (exact commands)
+
+```bash
+xcode-select --install   # only if needed
+cargo build --release
+open target/release/phoenix-helper
+```
+
+> You do not need a brotli tool: the app decodes the archive itself with the `brotli` Rust crate.
+
+## Usage
+
+1. Open the app. The rows at the top show the current state.
+2. If Sunbird is missing, click **Install Sunbird**.
+3. Click **Download and install latest Phoenix**. Default: the version Sunbird recommends. Check the box if you want to try the newest one.
+4. A progress bar and spinner are shown while downloading.
+5. When it finishes, click **Open with Sunbird**.
+
+## Where are the files?
+
+| What | Windows | Linux | macOS |
+|---|---|---|---|
+| Phoenix install | `%LOCALAPPDATA%\DiscordPhoenix\app` | `~/.local/opt/discord-phoenix` | `~/Applications` (`.app`) |
+| Sunbird | `%LOCALAPPDATA%\Sunbird\sunbird.exe` | `~/.local/share/sunbird/sunbird` | `Sunbird.app` |
+| Sunbird data | `%LOCALAPPDATA%\DiscordPhoenix\sunbird` | `~/.local/share/sunbird` | `~/Library/Application Support/Sunbird` |
+
+On Windows the old `app` folder is renamed to `app-<old version>-backup`; at most 2 backups are kept. No user data is deleted.
+
+## Test mode (`PHOENIX_HELPER_HOME`)
+
+To redirect every file operation to a temporary folder:
+
+```powershell
+$env:PHOENIX_HELPER_HOME = "$env:TEMP\phoenix-helper-test"
+cargo run --release
+```
+
+In this mode Sunbird/Discord paths are looked up under that folder and closing the Discord process is disabled; the real installation is never touched. The footer shows a "Test mode" notice.
+
+## Tests
+
+```powershell
+cargo test
+```
+
+11 unit tests cover path logic, tar path safety, backup rotation and all three platform layouts, using temporary folders only.
+
+Real download + extraction + install test (downloads about 200 MB and installs only into a temp folder):
+
+```powershell
+cargo test full_install_from_network -- --ignored
+```
+
+## Project layout
+
+- `src/main.rs` — egui interface and state machine
+- `src/install.rs` — download, SHA-256, brotli + tar, backup, install, Discord process
+- `src/paths.rs` — platform paths and `PHOENIX_HELPER_HOME`
+- `src/sunbird.rs` — Sunbird detection, installation, launching
+- `src/health.rs` — problem checks and repairs
+
+## Known limitations
+
+- The installed Phoenix version is only known when a marker file exists (a Phoenix Helper or Sunbird install record). The version resource of `Discord.exe` is not read on Windows, so the version-mismatch warning is limited before the first install. The UI also shows the version found in the newest backup folder.
+- New Sunbird versions are not checked automatically; the app installs Sunbird when it is missing (on Windows it opens the official installer exe).
+- The Linux and macOS code paths are written and compiled in GitHub Actions, but were not tested by hand on real devices.
+- There is no settings file; checks run again on every launch.
