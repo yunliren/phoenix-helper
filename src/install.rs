@@ -589,6 +589,10 @@ pub fn install_staged(
                 let _ = restore_backup(paths, backup.as_deref());
                 return Err(err);
             }
+            let mut warnings = Vec::new();
+            if let Err(err) = crate::version::write_install_record(paths, version, "stable") {
+                warnings.push(format!("Could not write the install record: {err:#}"));
+            }
             progress(Progress {
                 fraction: 1.0,
                 text: "Installation complete.".into(),
@@ -597,7 +601,7 @@ pub fn install_staged(
                 version: version.to_string(),
                 target,
                 backup,
-                warnings: Vec::new(),
+                warnings,
                 verified: false,
             })
         }
@@ -621,6 +625,7 @@ fn move_staged_into(staging: &Path, target: &Path) -> Result<usize> {
             || name == ".phoenix-helper-backups"
             || name == ".install-discord"
             || name == ".phoenix-helper-version"
+            || name == ".phoenix-helper-install.json"
         {
             continue;
         }
@@ -653,7 +658,7 @@ fn remove_existing(path: &Path) -> Result<()> {
 
 fn backup_existing(paths: &Paths) -> Result<Option<PathBuf>> {
     // Name the backup after the old version (spec: app-<oldver>-backup).
-    let old_version = paths.installed_version().version;
+    let old_version = crate::version::detect(paths).version;
     let ver = sanitize_version(old_version.as_deref().unwrap_or("unknown"));
     match paths.layout {
         Layout::Windows => {
@@ -683,6 +688,7 @@ fn backup_existing(paths: &Paths) -> Result<Option<PathBuf>> {
                             | ".phoenix-helper-backups"
                             | ".install-discord"
                             | ".phoenix-helper-version"
+                            | ".phoenix-helper-install.json"
                     )
                 })
                 .collect();
@@ -1160,7 +1166,7 @@ mod tests {
                     paths.discord_install_path().is_some(),
                     "layout {layout:?}: install not visible"
                 );
-                let installed = paths.installed_version();
+                let installed = crate::version::detect(&paths);
                 assert_eq!(
                     installed.version.as_deref(),
                     Some(version),

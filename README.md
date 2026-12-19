@@ -25,6 +25,8 @@ The selector is filled from Discord's manifest and Sunbird's `discord.json`. If 
 
 **Open with Sunbird** is only enabled when both Sunbird and Discord Phoenix are installed. After a successful Phoenix install the app refreshes a "Discord Phoenix" launcher: a Start Menu shortcut on Windows (pointing to Sunbird when it is installed, otherwise to `Discord.exe`) and a `.desktop` entry on Linux. macOS is skipped because Sunbird adds its own. If Sunbird starts but no Discord process appears within about 8 seconds, the app shows a short error.
 
+The **Updates** card checks for new Phoenix builds at startup, every 30 minutes while the window is open, and whenever you press **Check now**. It reads the actually installed version (Windows: the `Discord.exe` PE version resource; Linux/macOS: the Sunbird marker or app bundle, with Phoenix Helper's own install record as a fallback) and compares it with Discord's newest stable manifest. It shows either "Discord Phoenix is up to date (x)" or "Update available: x (you have y)" with an **Update now** button that pre-selects that version and starts the install. If the newest build is ahead of Sunbird's recommendation it adds "Sunbird may not support the newest build yet". Network failures only show "Could not check for updates (offline?)".
+
 The **Problem check** panel:
 
 - Explains and resets Sunbird safe mode (`unclean-starts` >= 2).
@@ -126,7 +128,7 @@ In this mode Sunbird/Discord paths are looked up under that folder and closing t
 cargo test
 ```
 
-19 unit tests cover path logic, tar path safety, backup rotation, all three platform layouts, the version-to-URL builder, the selector's default logic and launcher shortcut decisions, using temporary folders only.
+23 unit tests cover path logic, tar path safety, backup rotation, all three platform layouts, the version-to-URL builder, the selector's default logic, launcher shortcut decisions, version comparison, version-source priority, plist parsing and update-state decisions, using temporary folders only. Real-environment checks (reading the actual `Discord.exe`, a full network install) are marked ignored.
 
 Real download + extraction + install test (downloads about 200 MB and installs only into a temp folder):
 
@@ -138,13 +140,16 @@ cargo test full_install_from_network -- --ignored
 
 - `src/main.rs` — egui interface and state machine
 - `src/install.rs` — download, SHA-256, brotli + tar, backup, install, Discord process
+- `src/version.rs` — real installed-version detection (PE resource, markers, install record)
+- `src/update.rs` — update-check decisions and fetching
+- `src/shortcut.rs` — Start Menu / `.desktop` launcher shortcut
 - `src/paths.rs` — platform paths and `PHOENIX_HELPER_HOME`
 - `src/sunbird.rs` — Sunbird detection, installation, launching
 - `src/health.rs` — problem checks and repairs
 
 ## Known limitations
 
-- The installed Phoenix version is only known when a marker file exists (a Phoenix Helper or Sunbird install record). The version resource of `Discord.exe` is not read on Windows, so the version-mismatch warning is limited before the first install. The UI also shows the version found in the newest backup folder.
+- On Linux and macOS the installed Phoenix version comes from the Sunbird marker or the app bundle; on Windows the `Discord.exe` PE version resource is used. If all of those are missing, Phoenix Helper's install record (written after each install) is used.
 - New Sunbird versions are not checked automatically; the app installs Sunbird when it is missing (on Windows it opens the official installer exe).
 - The Linux and macOS code paths are written and compiled in GitHub Actions, but were not tested by hand on real devices.
 - Old Discord builds may disappear from the CDN (HTTP 403/404); if that happens, choose another version in the picker.

@@ -320,23 +320,6 @@ impl Paths {
         }
     }
 
-    /// Installed Discord Phoenix version, read only from trusted marker files.
-    pub fn installed_version(&self) -> VersionInfo {
-        if let Some(v) = read_first_line(&self.version_marker_path()) {
-            return VersionInfo {
-                version: Some(v),
-                source: Some("Phoenix Helper record".into()),
-            };
-        }
-        if let Some(v) = read_first_line(&self.marker_path()) {
-            return VersionInfo {
-                version: Some(v),
-                source: Some("Sunbird install record".into()),
-            };
-        }
-        VersionInfo::default()
-    }
-
     /// Newest version found in backup folders (informational only).
     pub fn newest_backup_version(&self) -> Option<(String, PathBuf)> {
         let mut entries = self.backup_entries();
@@ -389,12 +372,6 @@ impl Paths {
         found.dedup();
         found
     }
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct VersionInfo {
-    pub version: Option<String>,
-    pub source: Option<String>,
 }
 
 pub fn read_first_line(path: &Path) -> Option<String> {

@@ -9,6 +9,8 @@ mod install;
 mod paths;
 mod shortcut;
 mod sunbird;
+mod update;
+mod version;
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -24,6 +26,7 @@ const GREEN: Color32 = Color32::from_rgb(72, 194, 106);
 const RED: Color32 = Color32::from_rgb(232, 88, 88);
 const ORANGE: Color32 = Color32::from_rgb(240, 172, 72);
 const YELLOW: Color32 = Color32::from_rgb(232, 200, 80);
+const UPDATE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -48,6 +51,13 @@ fn main() -> eframe::Result {
 enum RemoteInfo {
     Loading,
     Ok,
+    Err(String),
+}
+
+#[derive(Clone, Debug)]
+enum UpdateState {
+    Loading,
+    Ready(Box<update::UpdateInfo>),
     Err(String),
 }
 
@@ -126,14 +136,17 @@ struct PhoenixHelperApp {
     sunbird: SunbirdStatus,
     discord_path: Option<std::path::PathBuf>,
     discord_date: Option<String>,
-    installed_version: paths::VersionInfo,
+    installed_version: version::InstalledVersion,
     backup_version: Option<String>,
 
     catalog: install::VersionCatalog,
     catalog_status: RemoteInfo,
-    catalog_rx: Option<Receiver<Result<install::VersionCatalog, String>>>,
     version_choice: install::VersionChoice,
     custom_version: String,
+
+    update: UpdateState,
+    update_rx: Option<Receiver<Result<update::UpdateInfo, String>>>,
+    last_update_check: Option<Instant>,
 
     health: HealthReport,
 
@@ -166,13 +179,15 @@ impl PhoenixHelperApp {
             sunbird: SunbirdStatus::default(),
             discord_path: None,
             discord_date: None,
-            installed_version: paths::VersionInfo::default(),
+            installed_version: version::InstalledVersion::default(),
             backup_version: None,
             catalog: install::VersionCatalog::default(),
             catalog_status: RemoteInfo::Loading,
-            catalog_rx: None,
             version_choice: install::VersionChoice::default(),
             custom_version: String::new(),
+            update: UpdateState::Loading,
+            update_rx: None,
+            last_update_check: None,
             health: HealthReport::default(),
             job: None,
             progress_visible: false,
@@ -199,7 +214,7 @@ impl PhoenixHelperApp {
             "Install folder: {}",
             app.paths.install_root.display()
         ));
-        app.start_catalog_check(&cc.egui_ctx);
+        app.start_update_check(&cc.egui_ctx);
         app
     }
 
@@ -207,7 +222,7 @@ impl PhoenixHelperApp {
         self.sunbird = sunbird::detect(&self.paths);
         self.discord_path = self.paths.discord_install_path();
         self.discord_date = paths::format_mtime(&self.paths.app_dir());
-        self.installed_version = self.paths.installed_version();
+        self.installed_version = version::detect(&self.paths);
         self.backup_version = self.paths.newest_backup_version().map(|(v, _)| v);
     }
 
@@ -246,19 +261,36 @@ impl PhoenixHelperApp {
     // Background jobs
     // -----------------------------------------------------------------------
 
-    fn start_catalog_check(&mut self, ctx: &egui::Context) {
-        if self.catalog_rx.is_some() {
+    fn start_update_check(&mut self, ctx: &egui::Context) {
+        if self.update_rx.is_some() {
             return;
         }
-        self.catalog_status = RemoteInfo::Loading;
+        self.last_update_check = Some(Instant::now());
+        self.update = UpdateState::Loading;
+        if self.catalog.latest.is_none() && self.catalog.recommended.is_none() {
+            self.catalog_status = RemoteInfo::Loading;
+        }
         let (tx, rx) = mpsc::channel();
-        self.catalog_rx = Some(rx);
+        self.update_rx = Some(rx);
+        let paths = self.paths.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = install::fetch_catalog().map_err(|err| format!("{err:#}"));
+            let result = update::check(&paths).map_err(|err| format!("{err:#}"));
             let _ = tx.send(result);
             ctx.request_repaint();
         });
+    }
+
+    fn maybe_start_update_check(&mut self, ctx: &egui::Context) {
+        if self.update_rx.is_some() {
+            return;
+        }
+        let due = self
+            .last_update_check
+            .is_none_or(|last| last.elapsed() >= UPDATE_INTERVAL);
+        if due {
+            self.start_update_check(ctx);
+        }
     }
 
     fn begin_install(&mut self, ctx: &egui::Context) {
@@ -380,37 +412,46 @@ impl PhoenixHelperApp {
     }
 
     fn poll_background(&mut self, _ctx: &egui::Context) {
-        // Version catalog (a separate, short background job)
-        if let Some(rx) = self.catalog_rx.take() {
+        // Update check (also refreshes the version catalog)
+        if let Some(rx) = self.update_rx.take() {
             match rx.try_recv() {
-                Ok(Ok(catalog)) => {
-                    for notice in &catalog.notices {
+                Ok(Ok(info)) => {
+                    for notice in &info.catalog.notices {
                         self.push_log(format!("Version info warning: {notice}"));
                     }
-                    if let Some(latest) = &catalog.latest {
-                        self.push_log(format!("Latest stable: {}", latest.version));
+                    if let Some(latest) = &info.latest {
+                        self.push_log(format!("Latest stable: {latest}"));
                     }
-                    if let Some(recommended) = &catalog.recommended {
-                        self.push_log(format!("Sunbird recommendation: {}", recommended.version));
+                    if let Some(recommended) = &info.recommended {
+                        self.push_log(format!("Sunbird recommendation: {recommended}"));
                     }
-                    for other in &catalog.others {
-                        self.push_log(format!(
-                            "Other version: {} ({})",
-                            other.version,
-                            other.source.label()
-                        ));
+                    match &info.installed {
+                        Some(installed) => self.push_log(format!(
+                            "Installed Phoenix: {installed} ({})",
+                            info.installed_source
+                        )),
+                        None => self.push_log("Installed Phoenix version could not be detected."),
                     }
-                    self.catalog = catalog;
+                    self.catalog = info.catalog.clone();
                     self.catalog_status = RemoteInfo::Ok;
+                    self.refresh_local();
                     self.rescan_health();
+                    self.update = UpdateState::Ready(Box::new(info));
                 }
                 Ok(Err(err)) => {
-                    self.push_log(format!("Could not fetch version info: {err}"));
-                    self.catalog_status = RemoteInfo::Err(err);
+                    self.push_log(format!("Could not check for updates: {err}"));
+                    if self.catalog.latest.is_none() && self.catalog.recommended.is_none() {
+                        self.catalog_status = RemoteInfo::Err(err.clone());
+                    }
+                    self.update = UpdateState::Err(err);
                 }
-                Err(TryRecvError::Empty) => self.catalog_rx = Some(rx),
+                Err(TryRecvError::Empty) => self.update_rx = Some(rx),
                 Err(TryRecvError::Disconnected) => {
-                    self.catalog_status = RemoteInfo::Err("Could not connect.".into());
+                    let err = "Could not connect.".to_string();
+                    if self.catalog.latest.is_none() && self.catalog.recommended.is_none() {
+                        self.catalog_status = RemoteInfo::Err(err.clone());
+                    }
+                    self.update = UpdateState::Err(err);
                 }
             }
         }
@@ -489,6 +530,14 @@ impl PhoenixHelperApp {
                 }
                 self.push_log(text);
                 self.refresh_local();
+                if ok {
+                    let installed = self.installed_version.version.clone();
+                    let source = self.installed_version.source.label().to_string();
+                    if let UpdateState::Ready(info) = &mut self.update {
+                        info.installed = installed;
+                        info.installed_source = source;
+                    }
+                }
                 self.rescan_health();
                 self.discord_running = install::discord_running(&self.paths);
             }
@@ -514,8 +563,12 @@ impl PhoenixHelperApp {
         if self.started.elapsed().as_secs_f32() < 1.6 {
             ctx.request_repaint();
         }
-        if self.job.is_some() || self.catalog_rx.is_some() || self.launch_check_rx.is_some() {
+        if self.job.is_some() || self.update_rx.is_some() || self.launch_check_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(120));
+        }
+        if let Some(last) = self.last_update_check {
+            let remaining = UPDATE_INTERVAL.saturating_sub(last.elapsed());
+            ctx.request_repaint_after(remaining.max(Duration::from_secs(1)));
         }
     }
 
@@ -538,6 +591,133 @@ impl PhoenixHelperApp {
                 .color(ui.visuals().weak_text_color()),
         );
         ui.add_space(6.0);
+    }
+
+    fn update_card(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        egui::Frame::new()
+            .fill(ui.visuals().faint_bg_color)
+            .corner_radius(12)
+            .inner_margin(12)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Updates").strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(self.update_rx.is_none(), egui::Button::new("Check now"))
+                            .clicked()
+                        {
+                            self.start_update_check(ctx);
+                        }
+                    });
+                });
+
+                let state = self.update.clone();
+                match state {
+                    UpdateState::Loading => {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().size(16.0));
+                            ui.label("Checking for updates…");
+                        });
+                    }
+                    UpdateState::Err(err) => {
+                        ui.label(
+                            RichText::new("Could not check for updates (offline?)").color(RED),
+                        );
+                        ui.label(
+                            RichText::new(err.as_str())
+                                .small()
+                                .color(ui.visuals().weak_text_color()),
+                        );
+                    }
+                    UpdateState::Ready(info) => {
+                        match update::phoenix_update(
+                            info.installed.as_deref(),
+                            info.latest.as_deref(),
+                        ) {
+                            update::PhoenixUpdate::UpToDate { latest } => {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Discord Phoenix is up to date ({latest})"
+                                    ))
+                                    .strong()
+                                    .color(GREEN),
+                                );
+                            }
+                            update::PhoenixUpdate::Available { latest, installed } => {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Update available: {latest} (you have {installed})"
+                                    ))
+                                    .strong()
+                                    .color(YELLOW),
+                                );
+                                if ui
+                                    .add_enabled(
+                                        self.job.is_none(),
+                                        egui::Button::new("Update now"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.update_now(&latest, ctx);
+                                }
+                            }
+                            update::PhoenixUpdate::Unknown => {
+                                ui.label(
+                                    RichText::new("Installed Phoenix version unknown")
+                                        .color(ORANGE),
+                                );
+                                if let Some(latest) = &info.latest {
+                                    ui.label(
+                                        RichText::new(format!("Newest available: {latest}"))
+                                            .small(),
+                                    );
+                                }
+                            }
+                        }
+
+                        if update::needs_sunbird_warning(
+                            info.latest.as_deref(),
+                            info.recommended.as_deref(),
+                        ) {
+                            ui.label(
+                                RichText::new("Sunbird may not support the newest build yet")
+                                    .small()
+                                    .color(YELLOW),
+                            );
+                        }
+
+                        let mut detail = Vec::new();
+                        match &info.installed {
+                            Some(installed) => detail
+                                .push(format!("Installed {installed} ({})", info.installed_source)),
+                            None => detail.push("Installed version unknown".to_string()),
+                        }
+                        if let Some(recommended) = &info.recommended {
+                            detail.push(format!("Sunbird recommends {recommended}"));
+                        }
+                        ui.label(
+                            RichText::new(detail.join(" · "))
+                                .small()
+                                .color(ui.visuals().weak_text_color()),
+                        );
+                    }
+                }
+            });
+        ui.add_space(8.0);
+    }
+
+    fn update_now(&mut self, latest: &str, ctx: &egui::Context) {
+        self.version_choice = if self
+            .catalog
+            .latest
+            .as_ref()
+            .is_some_and(|build| build.version == latest)
+        {
+            install::VersionChoice::Newest
+        } else {
+            install::VersionChoice::Known(latest.to_string())
+        };
+        self.begin_install(ctx);
     }
 
     fn status_section(&mut self, ui: &mut Ui, ctx: &egui::Context) {
@@ -587,7 +767,7 @@ impl PhoenixHelperApp {
                     let version = match (&self.installed_version.version, &self.backup_version) {
                         (Some(v), _) => format!(
                             "Version {v} ({})",
-                            self.installed_version.source.as_deref().unwrap_or("record")
+                            self.installed_version.source.label()
                         ),
                         (None, Some(backup)) => {
                             format!("Version unknown (last backup: {backup})")
@@ -754,7 +934,7 @@ impl PhoenixHelperApp {
                         );
                     }
                     if let Some(recommended) = self.recommended_version()
-                        && health::is_newer(version, &recommended)
+                        && version::is_newer(version, &recommended)
                     {
                         ui.label(
                             RichText::new(
@@ -1064,6 +1244,7 @@ impl eframe::App for PhoenixHelperApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_background(&ctx);
+        self.maybe_start_update_check(&ctx);
         self.tick_animations(&ctx);
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -1071,6 +1252,7 @@ impl eframe::App for PhoenixHelperApp {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     self.header(ui);
+                    self.update_card(ui, &ctx);
                     self.status_section(ui, &ctx);
                     self.actions_section(ui, &ctx);
                     self.discord_warning(ui, &ctx);

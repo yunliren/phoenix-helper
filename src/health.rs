@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::paths::Paths;
+use crate::version::{self, is_newer};
 
 #[derive(Clone, Debug, Default)]
 pub struct HealthReport {
@@ -24,7 +25,7 @@ pub fn scan(paths: &Paths, recommended: Option<&str>) -> HealthReport {
         .ok()
         .and_then(|text| text.trim().parse::<u32>().ok());
 
-    let version = paths.installed_version();
+    let version = version::detect(paths);
     let version_newer_than_recommended = match (version.version.as_deref(), recommended) {
         (Some(installed), Some(recommended)) => is_newer(installed, recommended),
         _ => false,
@@ -73,29 +74,6 @@ pub fn reset_safe_mode(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-pub fn parse_version(version: &str) -> Vec<u64> {
-    version
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|part| !part.is_empty())
-        .map(|part| part.parse::<u64>().unwrap_or(0))
-        .collect()
-}
-
-/// Is version `a` newer than version `b`?
-pub fn is_newer(a: &str, b: &str) -> bool {
-    let a = parse_version(a);
-    let b = parse_version(b);
-    let len = a.len().max(b.len());
-    for i in 0..len {
-        let x = *a.get(i).unwrap_or(&0);
-        let y = *b.get(i).unwrap_or(&0);
-        if x != y {
-            return x > y;
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,15 +108,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
-    }
-
-    #[test]
-    fn version_comparison() {
-        assert!(is_newer("2.0.101652", "2.0.101321"));
-        assert!(!is_newer("2.0.101321", "2.0.101652"));
-        assert!(!is_newer("2.0.101321", "2.0.101321"));
-        assert!(is_newer("2.1", "2.0.999"));
-        assert!(!is_newer("2.0", "2.0.0.1"));
     }
 
     #[test]
