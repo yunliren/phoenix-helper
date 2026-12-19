@@ -70,37 +70,108 @@ pub fn parse_discord_txt(text: &str) -> Option<PathBuf> {
     fallback
 }
 
-pub fn launch(paths: &Paths) -> Result<()> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchTarget {
+    WindowsShortcut(PathBuf),
+    LinuxDesktop(PathBuf),
+    Executable(PathBuf),
+    MacOpen,
+}
+
+/// Prefer Sunbird's own shortcut, then its executable. macOS uses `open -a`.
+pub fn choose_launch_target(
+    layout: Layout,
+    shortcut: Option<&Path>,
+    exe: Option<&Path>,
+) -> Option<LaunchTarget> {
+    match layout {
+        Layout::Macos => Some(LaunchTarget::MacOpen),
+        Layout::Windows => match shortcut {
+            Some(shortcut) => Some(LaunchTarget::WindowsShortcut(shortcut.to_path_buf())),
+            None => exe.map(|exe| LaunchTarget::Executable(exe.to_path_buf())),
+        },
+        Layout::Linux => match shortcut {
+            Some(shortcut) => Some(LaunchTarget::LinuxDesktop(shortcut.to_path_buf())),
+            None => exe.map(|exe| LaunchTarget::Executable(exe.to_path_buf())),
+        },
+    }
+}
+
+/// Starts Sunbird and returns a short description of what was used (for the log).
+pub fn launch(paths: &Paths) -> Result<String> {
     if !paths.sunbird_installed() {
         bail!("Sunbird is not installed.");
     }
-    match paths.layout {
-        Layout::Windows | Layout::Linux => {
-            let exe = paths
-                .sunbird_location()
-                .unwrap_or_else(|| paths.sunbird_exe.clone());
-            let is_shortcut = exe
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"));
-            if is_shortcut {
-                Command::new("cmd")
-                    .args(["/C", "start", "", &exe.to_string_lossy()])
-                    .spawn()
-                    .context("Could not open the Sunbird shortcut")?;
-            } else {
-                Command::new(&exe)
+    let shortcut = paths.sunbird_default_shortcut();
+    let exe = paths
+        .sunbird_exe
+        .exists()
+        .then_some(paths.sunbird_exe.as_path());
+    let target = choose_launch_target(paths.layout, shortcut.as_deref(), exe)
+        .context("Sunbird launcher not found.")?;
+
+    match target {
+        LaunchTarget::WindowsShortcut(shortcut) => {
+            Command::new("cmd")
+                .args(["/C", "start", "", &shortcut.to_string_lossy()])
+                .spawn()
+                .with_context(|| format!("Could not open {}", shortcut.display()))?;
+            Ok(format!("Sunbird shortcut: {}", shortcut.display()))
+        }
+        LaunchTarget::Executable(exe) => {
+            Command::new(&exe)
+                .spawn()
+                .with_context(|| format!("Could not start Sunbird: {}", exe.display()))?;
+            Ok(format!("Sunbird executable: {}", exe.display()))
+        }
+        LaunchTarget::LinuxDesktop(desktop) => {
+            let desktop_arg = desktop.to_string_lossy().to_string();
+            if Command::new("gio")
+                .arg("launch")
+                .arg(&desktop_arg)
+                .spawn()
+                .is_ok()
+            {
+                return Ok(format!(
+                    "Sunbird desktop entry: {} (gio)",
+                    desktop.display()
+                ));
+            }
+            let desktop_id = desktop
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().to_string())
+                .unwrap_or_else(|| "sunbird".into());
+            if Command::new("gtk-launch").arg(&desktop_id).spawn().is_ok() {
+                return Ok(format!(
+                    "Sunbird desktop entry: {} (gtk-launch)",
+                    desktop.display()
+                ));
+            }
+            if Command::new("xdg-open").arg(&desktop).spawn().is_ok() {
+                return Ok(format!(
+                    "Sunbird desktop entry: {} (xdg-open)",
+                    desktop.display()
+                ));
+            }
+            if let Some(exe) = exe {
+                Command::new(exe)
                     .spawn()
                     .with_context(|| format!("Could not start Sunbird: {}", exe.display()))?;
+                return Ok(format!(
+                    "Sunbird executable: {} (desktop launcher failed)",
+                    exe.display()
+                ));
             }
+            bail!("Could not launch Sunbird from {}", desktop.display())
         }
-        Layout::Macos => {
+        LaunchTarget::MacOpen => {
             Command::new("open")
                 .args(["-a", "Sunbird"])
                 .spawn()
                 .context("Could not open Sunbird (open -a Sunbird)")?;
+            Ok("open -a Sunbird".into())
         }
     }
-    Ok(())
 }
 
 pub fn install(paths: &Paths, progress: &mut dyn FnMut(Progress)) -> Result<String> {
@@ -234,5 +305,30 @@ mod tests {
             Some(PathBuf::from(r"C:\first"))
         );
         assert_eq!(parse_discord_txt("  \n# comment\n"), None);
+    }
+
+    #[test]
+    fn launch_target_prefers_sunbird_shortcut() {
+        let shortcut = Path::new(r"C:\Start Menu\Sunbird.lnk");
+        let exe = Path::new(r"C:\Sunbird\sunbird.exe");
+        assert_eq!(
+            choose_launch_target(Layout::Windows, Some(shortcut), Some(exe)),
+            Some(LaunchTarget::WindowsShortcut(shortcut.to_path_buf()))
+        );
+        assert_eq!(
+            choose_launch_target(Layout::Windows, None, Some(exe)),
+            Some(LaunchTarget::Executable(exe.to_path_buf()))
+        );
+        assert_eq!(choose_launch_target(Layout::Windows, None, None), None);
+
+        let desktop = Path::new("/home/u/.local/share/applications/sunbird.desktop");
+        assert_eq!(
+            choose_launch_target(Layout::Linux, Some(desktop), Some(exe)),
+            Some(LaunchTarget::LinuxDesktop(desktop.to_path_buf()))
+        );
+        assert_eq!(
+            choose_launch_target(Layout::Macos, None, None),
+            Some(LaunchTarget::MacOpen)
+        );
     }
 }

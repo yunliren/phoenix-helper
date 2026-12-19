@@ -297,7 +297,7 @@ impl Paths {
 
     pub fn sunbird_installed(&self) -> bool {
         if self.override_active {
-            return self.sunbird_exe.exists();
+            return self.sunbird_exe.exists() || self.sunbird_shortcut().is_some();
         }
         match self.layout {
             Layout::Windows => self.sunbird_exe.exists() || self.sunbird_shortcut().is_some(),
@@ -318,10 +318,59 @@ impl Paths {
         }
     }
 
+    /// Windows Start Menu programs folder (honors the test override).
+    pub fn start_menu_programs_dir(&self) -> PathBuf {
+        if self.override_active {
+            return self.install_root.join("Start Menu").join("Programs");
+        }
+        env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.home.join("AppData").join("Roaming"))
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+    }
+
+    /// Linux applications folder (honors the test override).
+    pub fn applications_dir(&self) -> PathBuf {
+        if self.override_active {
+            return self.install_root.join("applications");
+        }
+        self.home.join(".local").join("share").join("applications")
+    }
+
+    /// Desktop folders; OneDrive can redirect the Windows Desktop.
+    pub fn desktop_dirs(&self) -> Vec<PathBuf> {
+        if self.override_active {
+            return vec![self.install_root.join("Desktop")];
+        }
+        vec![
+            self.home.join("Desktop"),
+            self.home.join("OneDrive").join("Desktop"),
+        ]
+    }
+
+    /// Sunbird's own launcher shortcut, if it exists.
+    pub fn sunbird_default_shortcut(&self) -> Option<PathBuf> {
+        match self.layout {
+            Layout::Windows => self.sunbird_shortcut(),
+            Layout::Linux => {
+                let path = self.applications_dir().join("sunbird.desktop");
+                path.exists().then_some(path)
+            }
+            Layout::Macos => None,
+        }
+    }
+
     /// Windows Start Menu shortcut, if present.
     pub fn sunbird_shortcut(&self) -> Option<PathBuf> {
-        if self.override_active || self.layout != Layout::Windows {
+        if self.layout != Layout::Windows {
             return None;
+        }
+        if self.override_active {
+            let path = self.start_menu_programs_dir().join("Sunbird.lnk");
+            return path.exists().then_some(path);
         }
         let mut candidates = Vec::new();
         if let Some(appdata) = env::var_os("APPDATA") {

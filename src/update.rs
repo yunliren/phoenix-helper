@@ -186,13 +186,17 @@ mod tests {
             eprintln!("process: {process:?}");
         }
         let shortcuts = crate::shortcut::scan(&paths);
-        eprintln!(
-            "canonical: {:?} -> {:?}",
-            shortcuts.canonical_path, shortcuts.canonical_target
-        );
-        for item in &shortcuts.entries {
+        if let Some(item) = &shortcuts.sunbird {
             eprintln!(
-                "shortcut {:?}: {} -> {:?}",
+                "sunbird shortcut {:?}: {} -> {:?}",
+                item.status, item.entry.name, item.entry.target
+            );
+        } else {
+            eprintln!("sunbird shortcut: not found");
+        }
+        for item in &shortcuts.phoenix {
+            eprintln!(
+                "phoenix shortcut {:?}: {} -> {:?}",
                 item.status, item.entry.name, item.entry.target
             );
         }

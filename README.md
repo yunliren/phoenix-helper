@@ -23,7 +23,7 @@ Then, with one click:
 
 The selector is filled from Discord's manifest and Sunbird's `discord.json`. If the selected build is newer than Sunbird's recommendation, the app shows a yellow warning. Discord does not host every old build forever: an unavailable version returns HTTP 403/404 and the app explains that in plain English.
 
-**Open with Sunbird** is only enabled when both Sunbird and Discord Phoenix are installed. After a successful Phoenix install the app refreshes a "Discord Phoenix" launcher: a Start Menu shortcut on Windows (pointing to Sunbird when it is installed, otherwise to `Discord.exe`) and a `.desktop` entry on Linux. macOS is skipped because Sunbird adds its own.
+**Open with Sunbird** is only enabled when both Sunbird and Discord Phoenix are installed. It starts Sunbird through Sunbird's own default shortcut when one exists (Windows: `Sunbird.lnk`; Linux: `sunbird.desktop`), falling back to the Sunbird executable. macOS uses `open -a Sunbird`. The chosen shortcut/exe is written to the log. Phoenix Helper never creates or changes Start Menu/Desktop shortcuts.
 
 After Sunbird starts, the app watches new Discord processes for up to 10 seconds and reads their executable paths. If Phoenix started, it shows a green "Discord Phoenix started (pid …)". If another Discord install started, it shows a red error naming the real exe path ("Sunbird started Discord from … instead of Discord Phoenix. Sunbird is pointing at the wrong Discord.") with **Reinstall Sunbird** and **Open folder of Sunbird data** buttons. If nothing appeared, the "Discord did not open" error stays visible.
 
@@ -41,11 +41,11 @@ The **Problem check** panel:
 - Lists every Discord install it can find (Phoenix, regular Discord, PTB) with its version, marking the Phoenix one and the one Sunbird currently targets.
 - Reports when `plugins.json` has an empty `enabled` list but plugin files exist.
 
-The **Shortcuts** subsection under Problem check:
+The **Shortcuts** subsection under Problem check is a read-only report:
 
-- Creates/refreshes the canonical **Discord Phoenix (Sunbird)** shortcut (pointing at `sunbird.exe` when Sunbird is installed, otherwise the Phoenix `Discord.exe`).
-- Lists every Discord/Phoenix/Sunbird `.lnk` (Windows) or `.desktop` (Linux) entry from the Start Menu/applications folder and Desktop, with its resolved target, tagged `[OK]`, `[WRONG]`, `[DUPLICATE]` or `[STALE]`.
-- **Fix shortcuts** refreshes the canonical shortcut and retargets an existing "Discord Phoenix" shortcut at Sunbird. The checkbox **also remove duplicate Discord shortcuts** (off by default) only removes Phoenix-named duplicates that point nowhere useful; Discord's own shortcuts are never deleted.
+- Sunbird's own default shortcut (name and resolved target), tagged `[OK]` or `[STALE]`.
+- Any Discord Phoenix shortcuts found in the Start Menu/applications folder and Desktop, with their resolved targets.
+- No button here creates, retargets or deletes shortcuts; **Refresh** only re-reads the list.
 - The list collapses automatically when there are more than 5 entries.
 
 ## Build
@@ -141,7 +141,7 @@ In this mode Sunbird/Discord paths and the log file are placed under that folder
 cargo test
 ```
 
-32 unit tests cover path logic, tar path safety, backup rotation, all three platform layouts, the version-to-URL builder, the selector's default logic, shortcut classification (OK/WRONG/DUPLICATE/STALE), `.desktop` parsing, version comparison, version-source priority, plist parsing, update-state decisions, process-path matching, launch classification, discord.txt parsing, install listing and log rotation, using temporary folders only. Real-environment checks (reading the actual `Discord.exe`, a full network install) are marked ignored.
+29 unit tests cover path logic, tar path safety, backup rotation, all three platform layouts, the version-to-URL builder, the selector's default logic, Sunbird launch preference, shortcut report status, `.desktop` parsing, version comparison, version-source priority, plist parsing, update-state decisions, process-path matching, launch classification, discord.txt parsing, install listing and log rotation, using temporary folders only. Real-environment checks (reading the actual `Discord.exe`, a full network install) are marked ignored.
 
 Real download + extraction + install test (downloads about 200 MB and installs only into a temp folder):
 

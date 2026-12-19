@@ -1,17 +1,15 @@
-//! Start Menu / application launcher shortcuts and the Shortcuts manager.
+//! Read-only report of Sunbird and Discord Phoenix shortcuts.
 //!
-//! All file operations honor `PHOENIX_HELPER_HOME` through [`Paths`].
+//! Phoenix Helper never creates, retargets or deletes Start Menu/Desktop
+//! shortcuts. This module only lists what exists.
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
 use crate::paths::{Layout, Paths, path_is_within};
-
-pub const CANONICAL_NAME: &str = "Discord Phoenix (Sunbird)";
-const CANONICAL_DESKTOP_FILE: &str = "discord-phoenix-sunbird.desktop";
 
 // ---------------------------------------------------------------------------
 // Public data
@@ -27,8 +25,6 @@ pub struct ShortcutEntry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShortcutStatus {
     Ok,
-    Wrong,
-    Duplicate,
     Stale,
 }
 
@@ -36,146 +32,43 @@ impl ShortcutStatus {
     pub fn tag(self) -> &'static str {
         match self {
             Self::Ok => "[OK]",
-            Self::Wrong => "[WRONG]",
-            Self::Duplicate => "[DUPLICATE]",
             Self::Stale => "[STALE]",
         }
     }
 }
 
 #[derive(Clone, Debug)]
-pub struct ClassifiedShortcut {
+pub struct ReportedShortcut {
     pub entry: ShortcutEntry,
     pub status: ShortcutStatus,
-    pub canonical: bool,
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct ShortcutScan {
-    pub entries: Vec<ClassifiedShortcut>,
-    pub canonical_path: Option<PathBuf>,
-    pub canonical_target: Option<PathBuf>,
+pub struct ShortcutReport {
+    /// Sunbird's own default shortcut, if one exists.
+    pub sunbird: Option<ReportedShortcut>,
+    /// Any shortcut that looks like it belongs to Discord Phoenix.
+    pub phoenix: Vec<ReportedShortcut>,
     pub errors: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct ShortcutFixReport {
-    pub actions: Vec<String>,
-    pub errors: Vec<String>,
+/// [OK] only when the target exists; missing/unknown targets are [STALE].
+pub fn status_for(target: Option<&Path>) -> ShortcutStatus {
+    match target {
+        Some(target) if target.exists() => ShortcutStatus::Ok,
+        _ => ShortcutStatus::Stale,
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Canonical shortcut
+// Scanning (read-only)
 // ---------------------------------------------------------------------------
 
-/// Sunbird if available, otherwise the Phoenix executable.
-pub fn canonical_target(paths: &Paths) -> Option<PathBuf> {
-    if paths.sunbird_installed() {
-        if paths.sunbird_exe.exists() {
-            return Some(paths.sunbird_exe.clone());
-        }
-        if let Some(location) = paths.sunbird_location() {
-            return Some(location);
-        }
+pub fn scan(paths: &Paths) -> ShortcutReport {
+    let mut report = ShortcutReport::default();
+    if paths.layout == Layout::Macos {
+        return report;
     }
-    paths.discord_executable()
-}
-
-/// The canonical `Discord Phoenix (Sunbird)` shortcut path.
-pub fn shortcut_path(paths: &Paths) -> Option<PathBuf> {
-    match paths.layout {
-        Layout::Windows => Some(start_menu_dir(paths).join(format!("{CANONICAL_NAME}.lnk"))),
-        Layout::Linux => Some(applications_dir(paths).join(CANONICAL_DESKTOP_FILE)),
-        Layout::Macos => None,
-    }
-}
-
-/// Creates or refreshes the canonical launcher shortcut.
-/// Returns the written path, or `None` when nothing is needed (macOS/no target).
-pub fn refresh(paths: &Paths) -> Result<Option<PathBuf>> {
-    let Some(target) = canonical_target(paths) else {
-        return Ok(None);
-    };
-    let Some(path) = shortcut_path(paths) else {
-        return Ok(None);
-    };
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).with_context(|| {
-            format!("Could not create the shortcut folder: {}", parent.display())
-        })?;
-    }
-    write_shortcut(&path, &target, CANONICAL_NAME)?;
-    Ok(Some(path))
-}
-
-fn write_shortcut(path: &Path, target: &Path, name: &str) -> Result<()> {
-    match extension(path).as_deref() {
-        Some("lnk") => create_windows_shortcut(target, path, name),
-        Some("desktop") => fs::write(path, desktop_entry_named(target, name))
-            .with_context(|| format!("Could not write: {}", path.display())),
-        _ => bail!("Unsupported shortcut type: {}", path.display()),
-    }
-}
-
-fn extension(path: &Path) -> Option<String> {
-    path.extension()
-        .map(|ext| ext.to_string_lossy().to_lowercase())
-}
-
-// ---------------------------------------------------------------------------
-// Shortcut folders
-// ---------------------------------------------------------------------------
-
-fn start_menu_dir(paths: &Paths) -> PathBuf {
-    if paths.override_active {
-        return paths.install_root.join("Start Menu").join("Programs");
-    }
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| paths.home.join("AppData").join("Roaming"))
-        .join("Microsoft")
-        .join("Windows")
-        .join("Start Menu")
-        .join("Programs")
-}
-
-fn applications_dir(paths: &Paths) -> PathBuf {
-    if paths.override_active {
-        return paths.install_root.join("applications");
-    }
-    paths.home.join(".local").join("share").join("applications")
-}
-
-fn desktop_dirs(paths: &Paths) -> Vec<PathBuf> {
-    if paths.override_active {
-        return vec![paths.install_root.join("Desktop")];
-    }
-    vec![
-        paths.home.join("Desktop"),
-        paths.home.join("OneDrive").join("Desktop"),
-    ]
-}
-
-fn shortcut_dirs(paths: &Paths) -> Vec<PathBuf> {
-    let mut dirs = match paths.layout {
-        Layout::Windows => vec![start_menu_dir(paths)],
-        Layout::Linux => vec![applications_dir(paths)],
-        Layout::Macos => return Vec::new(),
-    };
-    dirs.extend(desktop_dirs(paths));
-    dirs
-}
-
-// ---------------------------------------------------------------------------
-// Scanning and classification
-// ---------------------------------------------------------------------------
-
-pub fn scan(paths: &Paths) -> ShortcutScan {
-    let mut scan = ShortcutScan {
-        canonical_path: shortcut_path(paths),
-        canonical_target: canonical_target(paths),
-        ..Default::default()
-    };
 
     let mut files = Vec::new();
     for dir in shortcut_dirs(paths) {
@@ -186,8 +79,7 @@ pub fn scan(paths: &Paths) -> ShortcutScan {
 
     let wanted_ext = match paths.layout {
         Layout::Windows => "lnk",
-        Layout::Linux => "desktop",
-        Layout::Macos => return scan,
+        _ => "desktop",
     };
     files.retain(|file| extension(file).as_deref() == Some(wanted_ext));
 
@@ -202,47 +94,64 @@ pub fn scan(paths: &Paths) -> ShortcutScan {
         match resolve_lnk_targets(paths, &lnk_files) {
             Ok(targets) => targets,
             Err(err) => {
-                scan.errors
+                report
+                    .errors
                     .push(format!("Could not read .lnk targets: {err:#}"));
                 HashMap::new()
             }
         }
     };
 
-    let mut entries = Vec::new();
-    for file in files {
-        let (name, target) = if extension(&file).as_deref() == Some("desktop") {
-            let (name, target) = read_desktop_entry(&file);
-            (name, target)
-        } else {
-            let name = file
-                .file_stem()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            (Some(name), lnk_targets.get(&file).cloned().flatten())
-        };
-        let name = name.unwrap_or_else(|| {
-            file.file_stem()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default()
-        });
-        if !contains_keyword(&name) && !contains_keyword(&file.to_string_lossy()) {
-            continue;
-        }
-        entries.push(ShortcutEntry {
-            path: file,
-            name,
-            target,
+    let entries: Vec<ShortcutEntry> = files
+        .iter()
+        .map(|file| read_entry(file, &lnk_targets))
+        .collect();
+
+    if let Some(sunbird_path) = paths.sunbird_default_shortcut() {
+        let entry = entries
+            .iter()
+            .find(|entry| same_file(&entry.path, &sunbird_path))
+            .cloned()
+            .unwrap_or_else(|| ShortcutEntry {
+                path: sunbird_path.clone(),
+                name: sunbird_path
+                    .file_stem()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Sunbird".into()),
+                target: None,
+            });
+        report.sunbird = Some(ReportedShortcut {
+            status: status_for(entry.target.as_deref()),
+            entry,
         });
     }
 
-    scan.entries = classify(
-        &entries,
-        paths.sunbird_installed(),
-        scan.canonical_target.as_deref(),
-        scan.canonical_path.as_deref(),
-    );
-    scan
+    let roots = paths.phoenix_roots();
+    for entry in entries {
+        let name_matches = entry.name.to_lowercase().contains("phoenix");
+        let target_matches = entry
+            .target
+            .as_deref()
+            .is_some_and(|target| roots.iter().any(|root| path_is_within(target, root)));
+        if name_matches || target_matches {
+            report.phoenix.push(ReportedShortcut {
+                status: status_for(entry.target.as_deref()),
+                entry,
+            });
+        }
+    }
+
+    report
+}
+
+fn shortcut_dirs(paths: &Paths) -> Vec<PathBuf> {
+    let mut dirs = match paths.layout {
+        Layout::Windows => vec![paths.start_menu_programs_dir()],
+        Layout::Linux => vec![paths.applications_dir()],
+        Layout::Macos => return Vec::new(),
+    };
+    dirs.extend(paths.desktop_dirs());
+    dirs
 }
 
 fn collect_files(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
@@ -262,259 +171,41 @@ fn collect_files(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn contains_keyword(text: &str) -> bool {
-    let text = text.to_lowercase();
-    text.contains("discord") || text.contains("phoenix") || text.contains("sunbird")
-}
-
-/// Pure classification used by the UI and tests.
-pub fn classify(
-    entries: &[ShortcutEntry],
-    sunbird_installed: bool,
-    canonical_target: Option<&Path>,
-    canonical_path: Option<&Path>,
-) -> Vec<ClassifiedShortcut> {
-    let mut result: Vec<ClassifiedShortcut> = entries
-        .iter()
-        .map(|entry| {
-            let canonical = canonical_path.is_some_and(|path| same_path(&entry.path, path));
-            let canonical_ok = canonical
-                && match (canonical_target, entry.target.as_deref()) {
-                    (Some(expected), Some(actual)) => same_path(expected, actual),
-                    _ => false,
-                };
-            let stale = entry.target.as_ref().is_none_or(|target| !target.exists());
-            let wrong = sunbird_installed
-                && entry.name.to_lowercase().contains("discord phoenix")
-                && entry.target.as_deref().is_some_and(is_raw_discord_exe);
-            let status = if canonical_ok {
-                ShortcutStatus::Ok
-            } else if stale {
-                ShortcutStatus::Stale
-            } else if wrong {
-                ShortcutStatus::Wrong
-            } else {
-                ShortcutStatus::Ok
-            };
-            ClassifiedShortcut {
-                entry: entry.clone(),
-                status,
-                canonical,
-            }
-        })
-        .collect();
-
-    // Same display name with different targets -> mark the extra ones.
-    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
-    for (index, item) in result.iter().enumerate() {
-        groups
-            .entry(item.entry.name.to_lowercase())
-            .or_default()
-            .push(index);
-    }
-    for indices in groups.values().filter(|group| group.len() > 1) {
-        if !has_different_targets(&result, indices) {
-            continue;
-        }
-        let keeper = indices
-            .iter()
-            .find(|index| result[**index].canonical)
-            .or_else(|| {
-                indices.iter().find(|index| {
-                    result[**index]
-                        .entry
-                        .target
-                        .as_ref()
-                        .is_some_and(|target| target.exists())
-                })
-            })
-            .copied()
-            .unwrap_or(indices[0]);
-        for index in indices {
-            if *index != keeper && result[*index].status == ShortcutStatus::Ok {
-                result[*index].status = ShortcutStatus::Duplicate;
-            }
-        }
-    }
-    result
-}
-
-fn has_different_targets(entries: &[ClassifiedShortcut], indices: &[usize]) -> bool {
-    for a in 0..indices.len() {
-        for b in (a + 1)..indices.len() {
-            let ta = entries[indices[a]].entry.target.as_deref();
-            let tb = entries[indices[b]].entry.target.as_deref();
-            let same = match (ta, tb) {
-                (Some(x), Some(y)) => same_path(x, y),
-                (None, None) => true,
-                _ => false,
-            };
-            if !same {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-pub fn same_path(a: &Path, b: &Path) -> bool {
-    path_is_within(a, b) && path_is_within(b, a)
-}
-
-pub fn is_raw_discord_exe(path: &Path) -> bool {
-    path.file_name()
-        .map(|name| {
-            let name = name.to_string_lossy().to_lowercase();
-            name.starts_with("discord") && name.ends_with(".exe")
-        })
-        .unwrap_or(false)
-}
-
-// ---------------------------------------------------------------------------
-// One-click fix
-// ---------------------------------------------------------------------------
-
-pub fn fix(paths: &Paths, remove_duplicates: bool, scan: &ShortcutScan) -> ShortcutFixReport {
-    let mut report = ShortcutFixReport::default();
-
-    match refresh(paths) {
-        Ok(Some(path)) => report
-            .actions
-            .push(format!("Canonical shortcut refreshed: {}", path.display())),
-        Ok(None) => report
-            .actions
-            .push("No Discord Phoenix or Sunbird target; canonical shortcut skipped.".into()),
-        Err(err) => report.errors.push(format!("Canonical shortcut: {err:#}")),
-    }
-
-    let sunbird_target = if paths.sunbird_installed() {
-        if paths.sunbird_exe.exists() {
-            Some(paths.sunbird_exe.clone())
-        } else {
-            paths.sunbird_location()
+fn read_entry(file: &Path, lnk_targets: &HashMap<PathBuf, Option<PathBuf>>) -> ShortcutEntry {
+    if extension(file).as_deref() == Some("desktop") {
+        let (name, target) = read_desktop_entry(file);
+        ShortcutEntry {
+            path: file.to_path_buf(),
+            name: name.unwrap_or_else(|| file_stem(file)),
+            target,
         }
     } else {
-        None
-    };
-
-    // Retarget one legacy "Discord Phoenix" shortcut at Sunbird.
-    if let Some(sunbird) = &sunbird_target {
-        let candidate = scan
-            .entries
-            .iter()
-            .filter(|item| item.entry.name.eq_ignore_ascii_case("Discord Phoenix"))
-            .filter(|item| item.entry.target.as_deref().is_some_and(is_raw_discord_exe))
-            .min_by_key(|item| {
-                let in_start_menu = item
-                    .entry
-                    .path
-                    .parent()
-                    .is_some_and(|parent| parent.starts_with(start_menu_dir(paths)));
-                (!in_start_menu, item.entry.path.clone())
-            });
-        if let Some(item) = candidate {
-            match write_shortcut(&item.entry.path, sunbird, "Discord Phoenix") {
-                Ok(()) => report.actions.push(format!(
-                    "Retargeted {} -> {}",
-                    item.entry.path.display(),
-                    sunbird.display()
-                )),
-                Err(err) => report.errors.push(format!(
-                    "Could not retarget {}: {err:#}",
-                    item.entry.path.display()
-                )),
-            }
+        ShortcutEntry {
+            path: file.to_path_buf(),
+            name: file_stem(file),
+            target: lnk_targets.get(file).cloned().flatten(),
         }
     }
-
-    if remove_duplicates {
-        for item in &scan.entries {
-            if item.status != ShortcutStatus::Duplicate {
-                continue;
-            }
-            // Only Phoenix-named duplicates; never Discord's own shortcuts.
-            if !item.entry.name.to_lowercase().contains("phoenix") {
-                continue;
-            }
-            if item
-                .entry
-                .target
-                .as_deref()
-                .is_some_and(|target| useful_target(paths, target, sunbird_target.as_deref()))
-            {
-                continue;
-            }
-            match fs::remove_file(&item.entry.path) {
-                Ok(()) => report.actions.push(format!(
-                    "Removed duplicate: {} ({})",
-                    item.entry.path.display(),
-                    item.entry
-                        .target
-                        .as_ref()
-                        .map(|t| t.display().to_string())
-                        .unwrap_or_else(|| "target unknown".into())
-                )),
-                Err(err) => report.errors.push(format!(
-                    "Could not remove {}: {err}",
-                    item.entry.path.display()
-                )),
-            }
-        }
-    }
-
-    report
 }
 
-fn useful_target(paths: &Paths, target: &Path, sunbird_target: Option<&Path>) -> bool {
-    if sunbird_target.is_some_and(|sunbird| same_path(target, sunbird)) {
-        return true;
-    }
-    if paths
-        .phoenix_roots()
-        .iter()
-        .any(|root| path_is_within(target, root))
-    {
-        return true;
-    }
-    if path_is_within(target, &paths.sunbird_data_dir) {
-        return true;
-    }
-    false
+fn file_stem(path: &Path) -> String {
+    path.file_stem()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+fn extension(path: &Path) -> Option<String> {
+    path.extension()
+        .map(|ext| ext.to_string_lossy().to_lowercase())
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    path_is_within(a, b) && path_is_within(b, a)
 }
 
 // ---------------------------------------------------------------------------
 // .desktop files
 // ---------------------------------------------------------------------------
-
-pub fn desktop_entry_named(exec: &Path, name: &str) -> String {
-    format!(
-        "[Desktop Entry]\n\
-         Type=Application\n\
-         Name={name}\n\
-         Comment={name}\n\
-         Exec={}\n\
-         Terminal=false\n\
-         Categories=Network;InstantMessaging;\n",
-        desktop_exec(exec)
-    )
-}
-
-fn desktop_exec(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    if raw
-        .chars()
-        .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$' | '`'))
-    {
-        let escaped = raw
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('$', "\\$")
-            .replace('`', "\\`");
-        format!("\"{escaped}\"")
-    } else {
-        raw.into_owned()
-    }
-}
 
 fn read_desktop_entry(path: &Path) -> (Option<String>, Option<PathBuf>) {
     let Ok(text) = fs::read_to_string(path) else {
@@ -549,7 +240,7 @@ fn parse_exec(value: &str) -> Option<PathBuf> {
 }
 
 // ---------------------------------------------------------------------------
-// Reading .lnk targets
+// Reading .lnk targets (one PowerShell call, read-only)
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
@@ -612,29 +303,6 @@ fn resolve_lnk_targets(
 }
 
 // ---------------------------------------------------------------------------
-// Writing .lnk files
-// ---------------------------------------------------------------------------
-
-#[cfg(windows)]
-fn create_windows_shortcut(target: &Path, link: &Path, name: &str) -> Result<()> {
-    use mslnk::ShellLink;
-
-    let mut shell_link = ShellLink::new(target)
-        .map_err(|err| anyhow::anyhow!("Could not prepare the shortcut: {err}"))?;
-    shell_link.set_name(Some(name.into()));
-    shell_link.set_icon_location(Some(target.to_string_lossy().into_owned()));
-    shell_link
-        .create_lnk(link)
-        .map_err(|err| anyhow::anyhow!("Could not write the shortcut: {err}"))?;
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn create_windows_shortcut(_target: &Path, _link: &Path, _name: &str) -> Result<()> {
-    bail!("Windows shortcuts can only be created on Windows")
-}
-
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -652,63 +320,17 @@ mod tests {
         root
     }
 
-    fn entry(name: &str, target: Option<&str>, path: &str) -> ShortcutEntry {
-        ShortcutEntry {
-            path: PathBuf::from(path),
-            name: name.into(),
-            target: target.map(PathBuf::from),
-        }
-    }
-
     #[test]
-    fn classifies_ok_wrong_duplicate_stale() {
-        let root = temp_root("classify");
-        let existing = root.join("Discord.exe");
-        fs::write(&existing, b"x").unwrap();
-        let other = root.join("other.exe");
-        fs::write(&other, b"x").unwrap();
-        let missing = root.join("missing.exe");
-        let sunbird = root.join("sunbird.exe");
-        fs::write(&sunbird, b"x").unwrap();
-        let canonical_path = root.join("Discord Phoenix (Sunbird).lnk");
-
-        let entries = vec![
-            entry(
-                "Discord Phoenix (Sunbird)",
-                Some(sunbird.to_str().unwrap()),
-                canonical_path.to_str().unwrap(),
-            ),
-            entry(
-                "Discord Phoenix",
-                Some(existing.to_str().unwrap()),
-                root.join("Discord Phoenix.lnk").to_str().unwrap(),
-            ),
-            entry(
-                "Discord Phoenix",
-                Some(other.to_str().unwrap()),
-                root.join("Discord Phoenix (2).lnk").to_str().unwrap(),
-            ),
-            entry(
-                "Old Discord Phoenix",
-                Some(missing.to_str().unwrap()),
-                root.join("Old Discord Phoenix.lnk").to_str().unwrap(),
-            ),
-            entry(
-                "Discord",
-                Some(existing.to_str().unwrap()),
-                root.join("Discord.lnk").to_str().unwrap(),
-            ),
-        ];
-
-        let classified = classify(&entries, true, Some(&sunbird), Some(&canonical_path));
-        assert_eq!(classified[0].status, ShortcutStatus::Ok);
-        assert!(classified[0].canonical);
-        assert_eq!(classified[1].status, ShortcutStatus::Wrong);
-        assert_eq!(classified[2].status, ShortcutStatus::Duplicate);
-        assert_eq!(classified[3].status, ShortcutStatus::Stale);
-        assert_eq!(classified[4].status, ShortcutStatus::Ok);
-        assert!(!classified[4].canonical);
-
+    fn shortcut_status_is_ok_only_when_target_exists() {
+        let root = temp_root("status");
+        let exists = root.join("Discord.exe");
+        fs::write(&exists, b"x").unwrap();
+        assert_eq!(status_for(Some(&exists)), ShortcutStatus::Ok);
+        assert_eq!(
+            status_for(Some(&root.join("missing.exe"))),
+            ShortcutStatus::Stale
+        );
+        assert_eq!(status_for(None), ShortcutStatus::Stale);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -728,112 +350,54 @@ mod tests {
     }
 
     #[test]
-    fn scans_desktop_files_under_override() {
-        let root = temp_root("desktop-scan");
+    fn scan_reports_sunbird_and_phoenix_without_writing() {
+        let root = temp_root("scan");
         let paths = Paths::with_override(root.clone(), Layout::Linux);
-        fs::create_dir_all(paths.install_root.join("applications")).unwrap();
+
+        let sunbird_target =
+            std::env::temp_dir().join(format!("phoenix-helper-sunbird-{}", std::process::id()));
+        fs::write(&sunbird_target, b"x").unwrap();
+        let phoenix_target = root.join("app").join("Discord.exe");
+        fs::create_dir_all(phoenix_target.parent().unwrap()).unwrap();
+        fs::write(&phoenix_target, b"x").unwrap();
+
+        let applications = paths.applications_dir();
+        fs::create_dir_all(&applications).unwrap();
         fs::write(
-            paths
-                .install_root
-                .join("applications")
-                .join("discord.desktop"),
-            "[Desktop Entry]\nName=Discord Phoenix\nExec=/opt/Discord/app/Discord\n",
+            applications.join("sunbird.desktop"),
+            format!(
+                "[Desktop Entry]\nName=Sunbird\nExec={}\n",
+                sunbird_target.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            applications.join("Discord Phoenix.desktop"),
+            format!(
+                "[Desktop Entry]\nName=Discord Phoenix\nExec={}\n",
+                phoenix_target.display()
+            ),
         )
         .unwrap();
 
-        let scan = scan(&paths);
-        assert_eq!(scan.entries.len(), 1);
-        assert_eq!(scan.entries[0].entry.name, "Discord Phoenix");
+        let before: Vec<_> = fs::read_dir(&applications).unwrap().flatten().collect();
+        let report = scan(&paths);
+        let after: Vec<_> = fs::read_dir(&applications).unwrap().flatten().collect();
+        assert_eq!(before.len(), after.len(), "scan must not write shortcuts");
+
+        let sunbird = report.sunbird.expect("Sunbird shortcut missing");
+        assert_eq!(sunbird.entry.name, "Sunbird");
         assert_eq!(
-            scan.entries[0].entry.target,
-            Some(PathBuf::from("/opt/Discord/app/Discord"))
+            sunbird.entry.target.as_deref(),
+            Some(sunbird_target.as_path())
         );
-        let _ = fs::remove_dir_all(&root);
-    }
+        assert_eq!(sunbird.status, ShortcutStatus::Ok);
 
-    #[test]
-    fn desktop_entry_quotes_paths_with_spaces() {
-        let entry =
-            desktop_entry_named(Path::new("/opt/discord-phoenix/Discord"), "Discord Phoenix");
-        assert!(entry.contains("Name=Discord Phoenix"));
-        assert!(entry.contains("Exec=/opt/discord-phoenix/Discord"));
+        assert_eq!(report.phoenix.len(), 1);
+        assert_eq!(report.phoenix[0].entry.name, "Discord Phoenix");
+        assert_eq!(report.phoenix[0].status, ShortcutStatus::Ok);
 
-        let spaced = desktop_entry_named(Path::new("/opt/my discord/Discord"), "Discord Phoenix");
-        assert!(spaced.contains("Exec=\"/opt/my discord/Discord\""));
-        assert!(spaced.contains("Name=Discord Phoenix"));
-    }
-
-    #[test]
-    fn shortcut_paths_stay_under_override() {
-        let root = temp_root("path");
-        for layout in [Layout::Windows, Layout::Linux] {
-            let paths = Paths::with_override(root.clone(), layout);
-            let path = shortcut_path(&paths).unwrap();
-            assert!(
-                path.starts_with(&root),
-                "layout {layout:?}: {}",
-                path.display()
-            );
-        }
-        let mac = Paths::with_override(root, Layout::Macos);
-        assert!(shortcut_path(&mac).is_none());
-    }
-
-    #[test]
-    fn linux_desktop_file_is_written_under_override() {
-        let root = temp_root("linux");
-        fs::create_dir_all(root.join("Discord")).unwrap();
-        fs::write(root.join("Discord").join("Discord"), b"x").unwrap();
-        let paths = Paths::with_override(root.clone(), Layout::Linux);
-        let written = refresh(&paths).unwrap().expect("desktop file");
-        assert!(written.starts_with(&root));
-        let content = fs::read_to_string(&written).unwrap();
-        assert!(content.contains(&format!("Name={CANONICAL_NAME}")));
-        assert!(content.contains("Exec="));
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_shortcut_is_written_and_resolved_under_override() {
-        let root = temp_root("windows");
-        let paths = Paths::with_override(root.clone(), Layout::Windows);
-        fs::create_dir_all(paths.app_dir()).unwrap();
-        let discord = paths.app_dir().join("Discord.exe");
-        fs::write(&discord, b"x").unwrap();
-        fs::create_dir_all(paths.sunbird_exe.parent().unwrap()).unwrap();
-        fs::write(&paths.sunbird_exe, b"x").unwrap();
-
-        let link = refresh(&paths).unwrap().expect("shortcut");
-        assert!(link.starts_with(&root));
-        assert!(link.exists(), "shortcut was not created");
-
-        // A legacy "Discord Phoenix" link pointing at the raw Discord.exe.
-        let legacy = start_menu_dir(&paths).join("Discord Phoenix.lnk");
-        create_windows_shortcut(&discord, &legacy, "Discord Phoenix").unwrap();
-
-        let scan = scan(&paths);
-        let legacy_item = scan
-            .entries
-            .iter()
-            .find(|item| item.entry.name.eq_ignore_ascii_case("Discord Phoenix"))
-            .expect("legacy shortcut not scanned");
-        assert_eq!(
-            legacy_item.entry.target.as_deref(),
-            Some(discord.as_path()),
-            "PowerShell should resolve the .lnk target"
-        );
-        assert_eq!(legacy_item.status, ShortcutStatus::Wrong);
-
-        let report = fix(&paths, false, &scan);
-        assert!(
-            report
-                .actions
-                .iter()
-                .any(|action| action.contains("Retargeted")),
-            "actions: {:?}",
-            report.actions
-        );
+        let _ = fs::remove_file(&sunbird_target);
         let _ = fs::remove_dir_all(&root);
     }
 }
