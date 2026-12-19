@@ -11,7 +11,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
-use crate::paths::{Layout, Paths};
+use crate::paths::{Layout, Paths, path_is_within};
 
 const DISCORD_MANIFEST: &str = "https://updates.discord.com/distributions/phoenix/manifests/latest";
 const SUNBIRD_DISCORD_JSON: &str = "https://assets.sunbird.tools/discord.json";
@@ -874,16 +874,62 @@ fn copy_dir_all(from: &Path, to: &Path) -> Result<()> {
 // Running Discord process
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscordProcess {
+    pub pid: u32,
+    pub name: String,
+    pub exe: PathBuf,
+    pub is_phoenix: bool,
+}
+
+/// All processes that look like Discord, with their executable paths.
+pub fn discord_processes(paths: &Paths) -> Vec<DiscordProcess> {
+    let roots = paths.phoenix_roots();
+    let mut found = Vec::new();
+    for (pid, name, exe) in all_processes() {
+        if !looks_like_discord(&name, &exe) {
+            continue;
+        }
+        let is_phoenix = roots.iter().any(|root| path_is_within(&exe, root));
+        found.push(DiscordProcess {
+            pid,
+            name,
+            exe,
+            is_phoenix,
+        });
+    }
+    found.sort_by_key(|process| process.pid);
+    found
+}
+
+fn looks_like_discord(name: &str, exe: &Path) -> bool {
+    name.to_lowercase().contains("discord")
+        || exe
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase().contains("discord"))
+            .unwrap_or(false)
+}
+
 /// PIDs of processes that belong to this Phoenix install.
 ///
 /// Matching is by executable path, so a regular Discord or Discord PTB install
 /// (`%LOCALAPPDATA%\Discord\...`) never blocks Phoenix installs.
 pub fn phoenix_pids(paths: &Paths) -> Vec<u32> {
-    let roots = process_roots(paths);
+    let roots = paths.phoenix_roots();
     if roots.is_empty() {
         return Vec::new();
     }
+    let mut found: Vec<u32> = all_processes()
+        .into_iter()
+        .filter(|(_, _, exe)| roots.iter().any(|root| path_is_within(exe, root)))
+        .map(|(pid, _, _)| pid)
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    found
+}
 
+fn all_processes() -> Vec<(u32, String, PathBuf)> {
     let Ok(mut system) = System::new() else {
         return Vec::new();
     };
@@ -892,22 +938,58 @@ pub fn phoenix_pids(paths: &Paths) -> Vec<u32> {
         true,
         ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
     );
+    system
+        .processes()
+        .iter()
+        .filter_map(|(pid, process)| {
+            let exe = process.exe()?;
+            if exe.as_os_str().is_empty() {
+                return None;
+            }
+            Some((
+                pid.as_u32(),
+                process.name().to_string_lossy().to_string(),
+                exe.to_path_buf(),
+            ))
+        })
+        .collect()
+}
 
-    let mut found = Vec::new();
-    for (pid, process) in system.processes() {
-        let Some(exe) = process.exe() else {
-            continue;
-        };
-        if exe.as_os_str().is_empty() {
-            continue;
-        }
-        if roots.iter().any(|root| path_is_within(exe, root)) {
-            found.push(pid.as_u32());
-        }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchOutcome {
+    Phoenix(Vec<DiscordProcess>),
+    Other(Vec<DiscordProcess>),
+    Nothing,
+}
+
+/// Phoenix wins if both kinds appeared; otherwise report the other install.
+pub fn classify_launch(mut processes: Vec<DiscordProcess>) -> LaunchOutcome {
+    processes.sort_by_key(process_rank);
+    let phoenix: Vec<DiscordProcess> = processes
+        .iter()
+        .filter(|process| process.is_phoenix)
+        .cloned()
+        .collect();
+    if !phoenix.is_empty() {
+        return LaunchOutcome::Phoenix(phoenix);
     }
-    found.sort_unstable();
-    found.dedup();
-    found
+    if !processes.is_empty() {
+        return LaunchOutcome::Other(processes);
+    }
+    LaunchOutcome::Nothing
+}
+
+/// Main executable first, helper processes last.
+fn process_rank(process: &DiscordProcess) -> (u8, u32) {
+    let name = process.name.to_lowercase();
+    let score = if name.contains("helper") {
+        2
+    } else if name.starts_with("discord") {
+        0
+    } else {
+        1
+    };
+    (score, process.pid)
 }
 
 pub fn discord_running(paths: &Paths) -> bool {
@@ -930,48 +1012,6 @@ pub fn force_close_discord(paths: &Paths) -> Result<usize> {
         signal_process(*pid, true)?;
     }
     Ok(pids.len())
-}
-
-fn process_roots(paths: &Paths) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    match paths.layout {
-        // ~/Applications is too broad on macOS; match Phoenix-named bundles only.
-        Layout::Macos => {
-            roots.extend(
-                paths
-                    .discord_app_bundles()
-                    .into_iter()
-                    .filter(|app| crate::paths::file_name_lower(app).contains("phoenix")),
-            );
-        }
-        _ => roots.push(paths.app_dir()),
-    }
-    if paths.layout != Layout::Macos
-        && let Some(exe) = paths.discord_executable()
-        && let Some(parent) = exe.parent()
-    {
-        roots.push(parent.to_path_buf());
-    }
-    roots.retain(|path| !path.as_os_str().is_empty());
-    roots.sort();
-    roots.dedup();
-    roots
-}
-
-/// Is `exe` inside `root`? Windows paths are compared case-insensitively and
-/// on component boundaries (`app` must not match `app-backup`).
-pub fn path_is_within(exe: &Path, root: &Path) -> bool {
-    if cfg!(windows) {
-        let exe = exe.to_string_lossy().replace('/', "\\").to_lowercase();
-        let root = root
-            .to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_lowercase();
-        !root.is_empty() && (exe == root || exe.starts_with(&(root + "\\")))
-    } else {
-        exe.starts_with(root)
-    }
 }
 
 fn signal_process(pid: u32, force: bool) -> Result<()> {
@@ -1135,6 +1175,32 @@ mod tests {
             root
         ));
         assert!(!path_is_within(Path::new("/opt/discord/Discord"), root));
+    }
+
+    #[test]
+    fn classifies_launched_processes() {
+        let phoenix = DiscordProcess {
+            pid: 10,
+            name: "Discord.exe".into(),
+            exe: PathBuf::from(r"C:\Users\me\AppData\Local\DiscordPhoenix\app\Discord.exe"),
+            is_phoenix: true,
+        };
+        let other = DiscordProcess {
+            pid: 20,
+            name: "Discord.exe".into(),
+            exe: PathBuf::from(r"C:\Users\me\AppData\Local\Discord\app-1.0\Discord.exe"),
+            is_phoenix: false,
+        };
+
+        assert_eq!(classify_launch(Vec::new()), LaunchOutcome::Nothing);
+        assert!(matches!(
+            classify_launch(vec![other.clone()]),
+            LaunchOutcome::Other(_)
+        ));
+        assert!(matches!(
+            classify_launch(vec![other, phoenix]),
+            LaunchOutcome::Phoenix(_)
+        ));
     }
 
     #[test]

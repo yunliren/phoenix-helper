@@ -15,7 +15,9 @@ pub struct HealthReport {
     pub installed_version: Option<String>,
     pub recommended_version: Option<String>,
     pub version_newer_than_recommended: bool,
-    pub multiple_installs: Vec<PathBuf>,
+    pub sunbird_target: Option<PathBuf>,
+    pub sunbird_target_ok: bool,
+    pub discord_installs: Vec<crate::version::DiscordInstall>,
     pub plugins_disabled: bool,
     pub plugin_files: usize,
 }
@@ -31,12 +33,17 @@ pub fn scan(paths: &Paths, recommended: Option<&str>) -> HealthReport {
         _ => false,
     };
 
-    let installs = paths.all_discord_installs();
-    let multiple_installs = if installs.len() > 1 {
-        installs
-    } else {
-        Vec::new()
-    };
+    let sunbird_target = paths
+        .sunbird_discord_txt()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|text| crate::sunbird::parse_discord_txt(&text));
+    let sunbird_target_ok = sunbird_target.as_ref().is_none_or(|target| {
+        paths
+            .phoenix_roots()
+            .iter()
+            .any(|root| crate::paths::path_is_within(target, root))
+    });
+    let discord_installs = crate::version::discord_installs(paths, sunbird_target.as_deref());
 
     let (plugins_disabled, plugin_files) = plugins_state(paths);
 
@@ -45,7 +52,9 @@ pub fn scan(paths: &Paths, recommended: Option<&str>) -> HealthReport {
         installed_version: version.version,
         recommended_version: recommended.map(str::to_owned),
         version_newer_than_recommended,
-        multiple_installs,
+        sunbird_target,
+        sunbird_target_ok,
+        discord_installs,
         plugins_disabled,
         plugin_files,
     }
@@ -144,10 +153,12 @@ mod tests {
         let parent = tmp.path().join("Local");
         let canonical = parent.join("DiscordPhoenix");
         let other = parent.join("DiscordPhoenix-old");
-        fs::create_dir_all(&canonical).unwrap();
-        fs::create_dir_all(&other).unwrap();
+        fs::create_dir_all(canonical.join("app")).unwrap();
+        fs::write(canonical.join("app").join("Discord.exe"), b"x").unwrap();
+        fs::create_dir_all(other.join("app")).unwrap();
+        fs::write(other.join("app").join("Discord.exe"), b"x").unwrap();
         let paths = Paths::with_override(canonical, Layout::Windows);
         let report = scan(&paths, None);
-        assert_eq!(report.multiple_installs.len(), 2);
+        assert_eq!(report.discord_installs.len(), 2);
     }
 }

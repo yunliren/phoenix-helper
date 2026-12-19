@@ -259,6 +259,42 @@ impl Paths {
             .find(|p| p.is_file())
     }
 
+    /// Folders whose executables count as "this Phoenix install".
+    pub fn phoenix_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        match self.layout {
+            // ~/Applications is too broad on macOS; match Phoenix-named bundles only.
+            Layout::Macos => {
+                roots.extend(
+                    self.discord_app_bundles()
+                        .into_iter()
+                        .filter(|app| file_name_lower(app).contains("phoenix")),
+                );
+            }
+            _ => roots.push(self.app_dir()),
+        }
+        if self.layout != Layout::Macos
+            && let Some(exe) = self.discord_executable()
+            && let Some(parent) = exe.parent()
+        {
+            roots.push(parent.to_path_buf());
+        }
+        roots.retain(|path| !path.as_os_str().is_empty());
+        roots.sort();
+        roots.dedup();
+        roots
+    }
+
+    /// `discord.txt` next to Sunbird (or in its data folder), if present.
+    pub fn sunbird_discord_txt(&self) -> Option<PathBuf> {
+        let mut candidates = Vec::new();
+        if let Some(parent) = self.sunbird_exe.parent() {
+            candidates.push(parent.join("discord.txt"));
+        }
+        candidates.push(self.sunbird_data_dir.join("discord.txt"));
+        candidates.into_iter().find(|path| path.exists())
+    }
+
     pub fn sunbird_installed(&self) -> bool {
         if self.override_active {
             return self.sunbird_exe.exists();
@@ -349,29 +385,6 @@ impl Paths {
             })
             .collect()
     }
-
-    /// Other Discord Phoenix installs next to this one (including the canonical one).
-    pub fn all_discord_installs(&self) -> Vec<PathBuf> {
-        let mut found = Vec::new();
-        let entries = self
-            .install_root
-            .parent()
-            .and_then(|parent| fs::read_dir(parent).ok());
-        if let Some(entries) = entries {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with("DiscordPhoenix") && entry.path().is_dir() {
-                    found.push(entry.path());
-                }
-            }
-        }
-        if !found.iter().any(|p| p == &self.install_root) {
-            found.push(self.install_root.clone());
-        }
-        found.sort();
-        found.dedup();
-        found
-    }
 }
 
 pub fn read_first_line(path: &Path) -> Option<String> {
@@ -406,6 +419,22 @@ pub fn file_name_lower(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().to_lowercase())
         .unwrap_or_default()
+}
+
+/// Is `exe` inside `root`? Windows paths are compared case-insensitively and
+/// on component boundaries (`app` must not match `app-backup`).
+pub fn path_is_within(exe: &Path, root: &Path) -> bool {
+    if cfg!(windows) {
+        let exe = exe.to_string_lossy().replace('/', "\\").to_lowercase();
+        let root = root
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase();
+        !root.is_empty() && (exe == root || exe.starts_with(&(root + "\\")))
+    } else {
+        exe.starts_with(root)
+    }
 }
 
 /// Extracts a version from names like `app-2.0.101652-backup`.

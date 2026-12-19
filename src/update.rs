@@ -177,6 +177,14 @@ mod tests {
             "installed={:?} source={} latest={:?} recommended={:?}",
             info.installed, info.installed_source, info.latest, info.recommended
         );
+        let sunbird = crate::sunbird::detect(&paths);
+        eprintln!("sunbird target: {:?}", sunbird.target);
+        for install in crate::version::discord_installs(&paths, sunbird.target.as_deref()) {
+            eprintln!("install: {install:?}");
+        }
+        for process in crate::install::discord_processes(&paths) {
+            eprintln!("process: {process:?}");
+        }
         assert!(info.latest.is_some(), "no latest version");
     }
 }

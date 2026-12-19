@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
-use crate::paths::{Layout, Paths, read_first_line};
+use crate::paths::{Layout, Paths, app_bundles, file_name_lower, path_is_within, read_first_line};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VersionSource {
@@ -169,6 +169,252 @@ pub fn plist_string(plist: &str, key: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_string())
 }
 
+/// The PE version resource of any executable (Windows only, `None` elsewhere).
+pub fn file_version(path: &Path) -> Option<String> {
+    windows_file_version(path)
+}
+
+// ---------------------------------------------------------------------------
+// All Discord installs (Phoenix, regular Discord, PTB...)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct DiscordInstall {
+    /// Install folder (or `.app` bundle on macOS).
+    pub path: PathBuf,
+    pub exe: Option<PathBuf>,
+    pub version: Option<String>,
+    pub is_phoenix: bool,
+    /// Does Sunbird's `discord.txt` point at this install?
+    pub sunbird_targets: bool,
+}
+
+pub fn discord_installs(paths: &Paths, sunbird_target: Option<&Path>) -> Vec<DiscordInstall> {
+    match paths.layout {
+        Layout::Windows => windows_installs(paths, sunbird_target),
+        Layout::Linux => linux_installs(paths, sunbird_target),
+        Layout::Macos => macos_installs(paths, sunbird_target),
+    }
+}
+
+fn install_entry(
+    paths: &Paths,
+    path: PathBuf,
+    exe: Option<PathBuf>,
+    version: Option<String>,
+    target: Option<&Path>,
+) -> DiscordInstall {
+    let roots = paths.phoenix_roots();
+    let is_phoenix = match &exe {
+        Some(exe) => roots.iter().any(|root| path_is_within(exe, root)),
+        None => roots.iter().any(|root| path_is_within(&path, root)),
+    };
+    let sunbird_targets = target.is_some_and(|target| match &exe {
+        Some(exe) => path_is_within(exe, target),
+        None => path_is_within(&path, target),
+    });
+    DiscordInstall {
+        path,
+        exe,
+        version,
+        is_phoenix,
+        sunbird_targets,
+    }
+}
+
+fn windows_installs(paths: &Paths, target: Option<&Path>) -> Vec<DiscordInstall> {
+    let Some(parent) = paths.install_root.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_dir()
+                && path.file_name().is_some_and(|name| {
+                    name.to_string_lossy().to_lowercase().starts_with("discord")
+                })
+        })
+        .collect();
+    if !dirs.iter().any(|dir| dir == &paths.install_root) {
+        dirs.push(paths.install_root.clone());
+    }
+    dirs.sort();
+    dirs.dedup();
+    dirs.into_iter()
+        .filter_map(|dir| {
+            let (exe, app_dir) = windows_exe(&dir);
+            if dir != paths.install_root && exe.is_none() {
+                return None;
+            }
+            let version = exe
+                .as_deref()
+                .and_then(file_version)
+                .or_else(|| app_dir.as_deref().and_then(folder_version));
+            Some(install_entry(paths, dir, exe, version, target))
+        })
+        .collect()
+}
+
+fn windows_exe(dir: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
+    let mut app_dirs: Vec<PathBuf> = fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.is_dir()
+                        && path.file_name().is_some_and(|name| {
+                            name.to_string_lossy().to_lowercase().starts_with("app")
+                        })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    app_dirs.sort_by(|a, b| {
+        let a_name = a
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        let b_name = b
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        // The canonical `app` folder first, then the newest `app-*` backup.
+        b_name
+            .eq("app")
+            .cmp(&a_name.eq("app"))
+            .then_with(|| b_name.cmp(&a_name))
+    });
+
+    for app in &app_dirs {
+        let Ok(entries) = fs::read_dir(app) else {
+            continue;
+        };
+        let mut exes: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.is_file()
+                    && path.file_name().is_some_and(|name| {
+                        let name = name.to_string_lossy().to_lowercase();
+                        name.starts_with("discord") && name.ends_with(".exe")
+                    })
+            })
+            .collect();
+        // Main executable before helper processes.
+        exes.sort_by_key(|path| {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            let score = if name == "discord.exe"
+                || name == "discordptb.exe"
+                || name == "discordcanary.exe"
+                || name == "discorddevelopment.exe"
+            {
+                0
+            } else if name.contains("helper") {
+                2
+            } else {
+                1
+            };
+            (score, name)
+        });
+        if let Some(exe) = exes.into_iter().next() {
+            return (Some(exe), Some(app.clone()));
+        }
+    }
+    (None, app_dirs.first().cloned())
+}
+
+fn folder_version(app_dir: &Path) -> Option<String> {
+    let name = app_dir.file_name()?.to_string_lossy().to_string();
+    crate::paths::extract_version(&name)
+}
+
+fn linux_installs(paths: &Paths, target: Option<&Path>) -> Vec<DiscordInstall> {
+    let mut dirs = vec![paths.install_root.clone()];
+    let bases = [
+        paths.home.join(".local").join("opt"),
+        paths.home.join(".local").join("share"),
+        PathBuf::from("/opt"),
+        PathBuf::from("/usr/share"),
+    ];
+    for base in bases {
+        let Ok(entries) = fs::read_dir(&base) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if entry.path().is_dir() && name.contains("discord") {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    dirs.into_iter()
+        .map(|dir| {
+            let exe = if dir == paths.install_root {
+                paths.discord_install_path()
+            } else {
+                None
+            }
+            .or_else(|| linux_exe(&dir));
+            let version = if dir == paths.install_root {
+                read_first_line(&dir.join(".install-discord"))
+            } else {
+                None
+            };
+            install_entry(paths, dir, exe, version, target)
+        })
+        .collect()
+}
+
+fn linux_exe(dir: &Path) -> Option<PathBuf> {
+    [
+        dir.join("Discord"),
+        dir.join("discord"),
+        dir.join("bin").join("discord-phoenix"),
+        dir.join("bin").join("DiscordDevelopment"),
+        dir.join("DiscordDevelopment"),
+    ]
+    .into_iter()
+    .find(|path| path.exists())
+}
+
+fn macos_installs(paths: &Paths, target: Option<&Path>) -> Vec<DiscordInstall> {
+    let mut apps = app_bundles(&paths.home.join("Applications"));
+    if !paths.override_active {
+        apps.extend(app_bundles(Path::new("/Applications")));
+    }
+    apps.retain(|app| file_name_lower(app).contains("discord"));
+    apps.sort();
+    apps.dedup();
+    apps.into_iter()
+        .map(|app| {
+            let version = fs::read_to_string(app.join("Contents").join("Info.plist"))
+                .ok()
+                .and_then(|plist| plist_string(&plist, "CFBundleShortVersionString"));
+            let exe = fs::read_dir(app.join("Contents").join("MacOS"))
+                .ok()
+                .and_then(|entries| {
+                    entries
+                        .flatten()
+                        .map(|entry| entry.path())
+                        .find(|path| path.is_file())
+                });
+            install_entry(paths, app, exe, version, target)
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Windows PE version resource (windows-sys FFI)
 // ---------------------------------------------------------------------------
@@ -285,6 +531,39 @@ mod tests {
         let detected = detect(&paths);
         assert_eq!(detected.version.as_deref(), Some("2.0.101652"));
         assert_eq!(detected.source, VersionSource::SunbirdMarker);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lists_phoenix_and_regular_installs() {
+        let root =
+            std::env::temp_dir().join(format!("phoenix-helper-installs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let local = root.join("Local");
+        let phoenix = local.join("DiscordPhoenix");
+        let regular = local.join("Discord");
+        fs::create_dir_all(phoenix.join("app")).unwrap();
+        fs::write(phoenix.join("app").join("Discord.exe"), b"x").unwrap();
+        fs::create_dir_all(regular.join("app-1.0.9000")).unwrap();
+        fs::write(regular.join("app-1.0.9000").join("Discord.exe"), b"x").unwrap();
+
+        let paths = Paths::with_override(phoenix.clone(), Layout::Windows);
+        let installs = discord_installs(&paths, Some(&phoenix.join("app")));
+        assert_eq!(installs.len(), 2);
+
+        let phoenix_entry = installs
+            .iter()
+            .find(|install| install.is_phoenix)
+            .expect("Phoenix install missing");
+        assert!(phoenix_entry.sunbird_targets);
+
+        let regular_entry = installs
+            .iter()
+            .find(|install| !install.is_phoenix)
+            .expect("regular Discord install missing");
+        assert_eq!(regular_entry.version.as_deref(), Some("1.0.9000"));
+        assert!(!regular_entry.sunbird_targets);
 
         let _ = fs::remove_dir_all(&root);
     }

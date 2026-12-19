@@ -23,20 +23,23 @@ Then, with one click:
 
 The selector is filled from Discord's manifest and Sunbird's `discord.json`. If the selected build is newer than Sunbird's recommendation, the app shows a yellow warning. Discord does not host every old build forever: an unavailable version returns HTTP 403/404 and the app explains that in plain English.
 
-**Open with Sunbird** is only enabled when both Sunbird and Discord Phoenix are installed. After a successful Phoenix install the app refreshes a "Discord Phoenix" launcher: a Start Menu shortcut on Windows (pointing to Sunbird when it is installed, otherwise to `Discord.exe`) and a `.desktop` entry on Linux. macOS is skipped because Sunbird adds its own. If Sunbird starts but no Discord process appears within about 8 seconds, the app shows a short error.
+**Open with Sunbird** is only enabled when both Sunbird and Discord Phoenix are installed. After a successful Phoenix install the app refreshes a "Discord Phoenix" launcher: a Start Menu shortcut on Windows (pointing to Sunbird when it is installed, otherwise to `Discord.exe`) and a `.desktop` entry on Linux. macOS is skipped because Sunbird adds its own.
+
+After Sunbird starts, the app watches new Discord processes for up to 10 seconds and reads their executable paths. If Phoenix started, it shows a green "Discord Phoenix started (pid …)". If another Discord install started, it shows a red error naming the real exe path ("Sunbird started Discord from … instead of Discord Phoenix. Sunbird is pointing at the wrong Discord.") with **Reinstall Sunbird** and **Open folder of Sunbird data** buttons. If nothing appeared, the "Discord did not open" error stays visible.
 
 The **Updates** card checks for new Phoenix builds at startup, every 30 minutes while the window is open, and whenever you press **Check now**. It reads the actually installed version (Windows: the `Discord.exe` PE version resource; Linux/macOS: the Sunbird marker or app bundle, with Phoenix Helper's own install record as a fallback) and compares it with Discord's newest stable manifest. It shows either "Discord Phoenix is up to date (x)" or "Update available: x (you have y)" with an **Update now** button that pre-selects that version and starts the install. If the newest build is ahead of Sunbird's recommendation it adds "Sunbird may not support the newest build yet". Network failures only show "Could not check for updates (offline?)".
 
-Process checks are by executable path: only processes under the Phoenix install folder block an update, so a regular Discord or Discord PTB install never does. If Phoenix is running when you press install/update, a warning card appears with **Close Discord** (graceful) and **Try again**; after 10 seconds a **Force close** option appears. Success and failure are shown as visible banners, not only in the log.
+Process checks are by executable path: only processes under the Phoenix install folder block an update, so a regular Discord or Discord PTB install never does. If Phoenix is running when you press install/update, a warning card appears with **Close Discord** (graceful, Phoenix processes only) and **Try again**; after 10 seconds a **Force close** option appears. Success and failure are shown as visible banners, not only in the log.
+
+Every launch/install/diagnostic line is also written with a timestamp to a persistent log file (rotated at 1 MB); the Details section has an **Open log file** link. Error and success banners never disappear on a timer: dismiss them with the X.
 
 The **Problem check** panel:
 
 - Explains and resets Sunbird safe mode (`unclean-starts` >= 2).
 - Warns when the installed Phoenix version is newer than Sunbird's recommendation and installs the recommended version.
-- Lists multiple Discord Phoenix installs and says which one Sunbird uses.
+- Shows the path in Sunbird's `discord.txt`. If it points outside the Phoenix install, it warns "Sunbird is set to start a different Discord: …" and offers **Reinstall Sunbird** (close all Discord apps first; the installer will ask which Discord to start).
+- Lists every Discord install it can find (Phoenix, regular Discord, PTB) with its version, marking the Phoenix one and the one Sunbird currently targets.
 - Reports when `plugins.json` has an empty `enabled` list but plugin files exist.
-
-If Discord is running during an install, the app says **"Discord is running, close it first"**. The **Close** button sends Discord a polite close request (on Windows `taskkill /IM Discord.exe`, without `/F`).
 
 ## Build
 
@@ -110,6 +113,7 @@ open target/release/phoenix-helper
 | Phoenix install | `%LOCALAPPDATA%\DiscordPhoenix\app` | `~/.local/opt/discord-phoenix` | `~/Applications` (`.app`) |
 | Sunbird | `%LOCALAPPDATA%\Sunbird\sunbird.exe` | `~/.local/share/sunbird/sunbird` | `Sunbird.app` |
 | Sunbird data | `%LOCALAPPDATA%\DiscordPhoenix\sunbird` | `~/.local/share/sunbird` | `~/Library/Application Support/Sunbird` |
+| Log file | `%LOCALAPPDATA%\PhoenixHelper\phoenix-helper.log` | `~/.local/share/PhoenixHelper/phoenix-helper.log` | `~/Library/Application Support/PhoenixHelper/phoenix-helper.log` |
 
 On Windows the old `app` folder is renamed to `app-<old version>-backup`; at most 2 backups are kept. No user data is deleted.
 
@@ -122,7 +126,7 @@ $env:PHOENIX_HELPER_HOME = "$env:TEMP\phoenix-helper-test"
 cargo run --release
 ```
 
-In this mode Sunbird/Discord paths are looked up under that folder and closing the Discord process is disabled; the real installation is never touched. The footer shows a "Test mode" notice.
+In this mode Sunbird/Discord paths and the log file are placed under that folder, so the real installation is never touched. The footer shows a "Test mode" notice.
 
 ## Tests
 
@@ -130,7 +134,7 @@ In this mode Sunbird/Discord paths are looked up under that folder and closing t
 cargo test
 ```
 
-25 unit tests cover path logic, tar path safety, backup rotation, all three platform layouts, the version-to-URL builder, the selector's default logic, launcher shortcut decisions, version comparison, version-source priority, plist parsing, update-state decisions and process-path matching, using temporary folders only. Real-environment checks (reading the actual `Discord.exe`, a full network install) are marked ignored.
+30 unit tests cover path logic, tar path safety, backup rotation, all three platform layouts, the version-to-URL builder, the selector's default logic, launcher shortcut decisions, version comparison, version-source priority, plist parsing, update-state decisions, process-path matching, launch classification, discord.txt parsing, install listing and log rotation, using temporary folders only. Real-environment checks (reading the actual `Discord.exe`, a full network install) are marked ignored.
 
 Real download + extraction + install test (downloads about 200 MB and installs only into a temp folder):
 
@@ -148,11 +152,12 @@ cargo test newest_update_changes_version_readout -- --ignored --nocapture
 
 - `src/main.rs` — egui interface and state machine
 - `src/install.rs` — download, SHA-256, brotli + tar, backup, install, Discord process
-- `src/version.rs` — real installed-version detection (PE resource, markers, install record)
+- `src/version.rs` — real installed-version detection (PE resource, markers, install record) and Discord install listing
 - `src/update.rs` — update-check decisions and fetching
 - `src/shortcut.rs` — Start Menu / `.desktop` launcher shortcut
+- `src/logging.rs` — persistent log file and OS "open" helper
 - `src/paths.rs` — platform paths and `PHOENIX_HELPER_HOME`
-- `src/sunbird.rs` — Sunbird detection, installation, launching
+- `src/sunbird.rs` — Sunbird detection, installation, launching, `discord.txt`
 - `src/health.rs` — problem checks and repairs
 
 ## Known limitations
@@ -161,4 +166,6 @@ cargo test newest_update_changes_version_readout -- --ignored --nocapture
 - New Sunbird versions are not checked automatically; the app installs Sunbird when it is missing (on Windows it opens the official installer exe).
 - The Linux and macOS code paths are written and compiled in GitHub Actions, but were not tested by hand on real devices.
 - Old Discord builds may disappear from the CDN (HTTP 403/404); if that happens, choose another version in the picker.
+- Launch diagnostics only look at newly started processes: if Sunbird reuses an already running Discord, the app may report that nothing opened.
+- The Sunbird target is whatever `discord.txt` contains; if that file is stale, the warning can be wrong until Sunbird rewrites it.
 - There is no settings file; checks run again on every launch.

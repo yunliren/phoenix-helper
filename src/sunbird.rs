@@ -19,6 +19,8 @@ pub struct SunbirdStatus {
     pub installed: bool,
     pub location: Option<PathBuf>,
     pub version: Option<String>,
+    /// Discord path Sunbird is configured to start (from discord.txt).
+    pub target: Option<PathBuf>,
 }
 
 pub fn detect(paths: &Paths) -> SunbirdStatus {
@@ -32,11 +34,40 @@ pub fn detect(paths: &Paths) -> SunbirdStatus {
         read_first_line(&dir.join("version.txt"))
             .or_else(|| read_first_line(&paths.sunbird_data_dir.join("version.txt")))
     });
+    let target = paths
+        .sunbird_discord_txt()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|text| parse_discord_txt(&text));
     SunbirdStatus {
         installed: paths.sunbird_installed(),
         location,
         version,
+        target,
     }
+}
+
+/// Reads Sunbird's `discord.txt`: either `discord=<path>` or a plain path line.
+pub fn parse_discord_txt(text: &str) -> Option<PathBuf> {
+    let mut fallback = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("discord=") {
+            let value = value.trim().trim_matches('"');
+            if !value.is_empty() {
+                return Some(PathBuf::from(value));
+            }
+        }
+        if fallback.is_none() {
+            let value = line.trim_matches('"');
+            if !value.is_empty() {
+                fallback = Some(PathBuf::from(value));
+            }
+        }
+    }
+    fallback
 }
 
 pub fn launch(paths: &Paths) -> Result<()> {
@@ -178,4 +209,30 @@ fn install_script(paths: &Paths, progress: &mut dyn FnMut(Progress)) -> Result<S
         );
     }
     Ok("Sunbird installed.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_discord_txt() {
+        assert_eq!(
+            parse_discord_txt(r"discord=C:\A\Phoenix\app"),
+            Some(PathBuf::from(r"C:\A\Phoenix\app"))
+        );
+        assert_eq!(
+            parse_discord_txt(r"C:\A\Discord\app-1.0"),
+            Some(PathBuf::from(r"C:\A\Discord\app-1.0"))
+        );
+        assert_eq!(
+            parse_discord_txt("\"C:\\A\\Discord\\app\"\n"),
+            Some(PathBuf::from(r"C:\A\Discord\app"))
+        );
+        assert_eq!(
+            parse_discord_txt("discord=C:\\first\nC:\\second\n"),
+            Some(PathBuf::from(r"C:\first"))
+        );
+        assert_eq!(parse_discord_txt("  \n# comment\n"), None);
+    }
 }

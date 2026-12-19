@@ -6,6 +6,7 @@
 
 mod health;
 mod install;
+mod logging;
 mod paths;
 mod shortcut;
 mod sunbird;
@@ -68,10 +69,17 @@ enum MessageKind {
     Err,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MessageAction {
+    ReinstallSunbird,
+    OpenSunbirdData,
+}
+
 #[derive(Clone, Debug)]
 struct Message {
     kind: MessageKind,
     text: String,
+    actions: Vec<MessageAction>,
 }
 
 impl Message {
@@ -79,19 +87,26 @@ impl Message {
         Self {
             kind: MessageKind::Ok,
             text: text.into(),
+            actions: Vec::new(),
         }
     }
     fn warn(text: impl Into<String>) -> Self {
         Self {
             kind: MessageKind::Warn,
             text: text.into(),
+            actions: Vec::new(),
         }
     }
     fn err(text: impl Into<String>) -> Self {
         Self {
             kind: MessageKind::Err,
             text: text.into(),
+            actions: Vec::new(),
         }
+    }
+    fn with_actions(mut self, actions: Vec<MessageAction>) -> Self {
+        self.actions = actions;
+        self
     }
     fn color(&self) -> Color32 {
         match self.kind {
@@ -158,7 +173,7 @@ struct PhoenixHelperApp {
 
     log: Vec<String>,
     message: Option<Message>,
-    launch_check_rx: Option<Receiver<bool>>,
+    launch_check_rx: Option<Receiver<install::LaunchOutcome>>,
 
     discord_running: bool,
     show_discord_warning: bool,
@@ -245,16 +260,19 @@ impl PhoenixHelperApp {
     }
 
     fn push_log(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        logging::log(&self.paths, &text);
         let secs = self.started.elapsed().as_secs();
-        self.log.push(format!(
-            "[{:02}:{:02}] {}",
-            secs / 60,
-            secs % 60,
-            text.into()
-        ));
+        self.log
+            .push(format!("[{:02}:{:02}] {text}", secs / 60, secs % 60));
         if self.log.len() > 500 {
             self.log.drain(0..100);
         }
+    }
+
+    fn show_message(&mut self, message: Message) {
+        self.push_log(message.text.clone());
+        self.message = Some(message);
     }
 
     fn fade(&self, index: usize) -> f32 {
@@ -321,13 +339,14 @@ impl PhoenixHelperApp {
             } else {
                 "Choose a version first."
             };
-            self.message = Some(Message::err(text));
+            self.show_message(Message::err(text));
             return;
         }
         self.discord_running = install::discord_running(&self.paths);
         if self.discord_running {
             self.show_discord_warning = true;
             self.last_process_check = Instant::now();
+            self.push_log("Discord is running - close it to install the update.");
             return;
         }
         self.show_discord_warning = false;
@@ -360,7 +379,7 @@ impl PhoenixHelperApp {
 
     fn begin_sunbird_install(&mut self, ctx: &egui::Context) {
         if self.job.is_some() {
-            self.message = Some(Message::warn(
+            self.show_message(Message::warn(
                 "Another operation is still running. Wait for it to finish.",
             ));
             return;
@@ -397,7 +416,7 @@ impl PhoenixHelperApp {
 
     fn begin_quit_discord(&mut self, ctx: &egui::Context, force: bool) {
         if self.job.is_some() {
-            self.message = Some(Message::warn(
+            self.show_message(Message::warn(
                 "Another operation is still running. Wait for it to finish.",
             ));
             return;
@@ -425,7 +444,7 @@ impl PhoenixHelperApp {
         self.discord_running = install::discord_running(&self.paths);
         if self.discord_running {
             self.show_discord_warning = true;
-            self.message = Some(Message::warn("Discord is still running."));
+            self.show_message(Message::warn("Discord is still running."));
         } else {
             self.show_discord_warning = false;
             self.quit_requested_at = None;
@@ -445,7 +464,7 @@ impl PhoenixHelperApp {
             self.discord_running = install::discord_running(&self.paths);
             if !self.discord_running {
                 if self.show_discord_warning {
-                    self.message = Some(Message::ok("Discord is closed."));
+                    self.show_message(Message::ok("Discord is closed."));
                 }
                 self.show_discord_warning = false;
                 self.quit_requested_at = None;
@@ -461,6 +480,30 @@ impl PhoenixHelperApp {
     }
 
     fn launch_sunbird(&mut self, ctx: &egui::Context) {
+        let wrong_target = self
+            .sunbird
+            .target
+            .as_ref()
+            .filter(|target| {
+                !self
+                    .paths
+                    .phoenix_roots()
+                    .iter()
+                    .any(|root| crate::paths::path_is_within(target, root))
+            })
+            .cloned();
+        if let Some(target) = wrong_target {
+            let text = format!(
+                "Sunbird is set to start Discord from {} instead of Discord Phoenix. Sunbird is pointing at the wrong Discord.",
+                target.display()
+            );
+            self.message = Some(Message::err(text.clone()).with_actions(vec![
+                MessageAction::ReinstallSunbird,
+                MessageAction::OpenSunbirdData,
+            ]));
+            self.push_log(text);
+            return;
+        }
         match sunbird::launch(&self.paths) {
             Ok(()) => {
                 self.message = Some(Message::ok("Opening Sunbird."));
@@ -470,9 +513,24 @@ impl PhoenixHelperApp {
                 self.launch_check_rx = Some(rx);
                 let ctx = ctx.clone();
                 std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_secs(8));
-                    let opened = paths.override_active || install::discord_running(&paths);
-                    let _ = tx.send(opened);
+                    let baseline: std::collections::HashSet<u32> =
+                        install::discord_processes(&paths)
+                            .into_iter()
+                            .map(|process| process.pid)
+                            .collect();
+                    let mut outcome = install::LaunchOutcome::Nothing;
+                    for _ in 0..10 {
+                        std::thread::sleep(Duration::from_secs(1));
+                        let started: Vec<_> = install::discord_processes(&paths)
+                            .into_iter()
+                            .filter(|process| !baseline.contains(&process.pid))
+                            .collect();
+                        if !started.is_empty() {
+                            outcome = install::classify_launch(started);
+                            break;
+                        }
+                    }
+                    let _ = tx.send(outcome);
                     ctx.request_repaint();
                 });
             }
@@ -528,11 +586,40 @@ impl PhoenixHelperApp {
             }
         }
 
-        // Post-launch check: did Discord actually appear?
+        // Post-launch check: did Discord actually appear, and which one?
         if let Some(rx) = self.launch_check_rx.take() {
             match rx.try_recv() {
-                Ok(true) => self.push_log("Discord process detected after launching Sunbird."),
-                Ok(false) => {
+                Ok(install::LaunchOutcome::Phoenix(processes)) => {
+                    let pid = processes.first().map(|process| process.pid).unwrap_or(0);
+                    let text = format!("Discord Phoenix started (pid {pid})");
+                    self.message = Some(Message::ok(text.clone()));
+                    self.push_log(text);
+                    self.discord_running = true;
+                }
+                Ok(install::LaunchOutcome::Other(processes)) => {
+                    let exe = processes
+                        .first()
+                        .map(|process| process.exe.display().to_string())
+                        .unwrap_or_else(|| "an unknown path".into());
+                    let text = format!(
+                        "Sunbird started Discord from {exe} instead of Discord Phoenix. Sunbird is pointing at the wrong Discord."
+                    );
+                    self.message = Some(Message::err(text.clone()).with_actions(vec![
+                        MessageAction::ReinstallSunbird,
+                        MessageAction::OpenSunbirdData,
+                    ]));
+                    self.push_log(text);
+                    for process in &processes {
+                        self.push_log(format!(
+                            "Discord process: {} (pid {}) {}",
+                            process.name,
+                            process.pid,
+                            process.exe.display()
+                        ));
+                    }
+                    self.discord_running = install::discord_running(&self.paths);
+                }
+                Ok(install::LaunchOutcome::Nothing) => {
                     let text = "Sunbird started but Discord did not open. Is Discord Phoenix installed? Try closing all Discord processes first.";
                     self.message = Some(Message::err(text));
                     self.push_log(text);
@@ -833,6 +920,10 @@ impl PhoenixHelperApp {
                         (None, None) => {
                             format!("Version unknown · {}", self.paths.sunbird_exe.display())
                         }
+                    };
+                    let detail = match &self.sunbird.target {
+                        Some(target) => format!("{detail} · target: {}", target.display()),
+                        None => detail,
                     };
                     (StatusKind::Ok, "Sunbird is installed", detail)
                 } else {
@@ -1171,10 +1262,39 @@ impl PhoenixHelperApp {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(message.text.as_str()).color(color));
-                    if ui.small_button("Close").clicked() {
+                    if ui.small_button("✖").on_hover_text("Dismiss").clicked() {
                         self.message = None;
                     }
                 });
+                if !message.actions.is_empty() {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for action in &message.actions {
+                            match action {
+                                MessageAction::ReinstallSunbird => {
+                                    if ui.button("Reinstall Sunbird").clicked() {
+                                        self.begin_sunbird_install(ctx);
+                                    }
+                                }
+                                MessageAction::OpenSunbirdData => {
+                                    if ui.button("Open folder of Sunbird data").clicked() {
+                                        match logging::open_path(&self.paths.sunbird_data_dir) {
+                                            Ok(()) => self.push_log(format!(
+                                                "Opened: {}",
+                                                self.paths.sunbird_data_dir.display()
+                                            )),
+                                            Err(err) => {
+                                                self.show_message(Message::err(format!(
+                                                    "Could not open the folder: {err:#}"
+                                                )));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
             });
     }
 
@@ -1200,7 +1320,6 @@ impl PhoenixHelperApp {
                 });
 
                 let health = self.health.clone();
-                let canonical_app = self.paths.app_dir();
                 let mut issues = 0usize;
 
                 if let Some(crashes) = health.safe_mode_crashes.filter(|n| *n >= 2) {
@@ -1231,19 +1350,52 @@ impl PhoenixHelperApp {
                     }
                 }
 
-                if !health.multiple_installs.is_empty() {
+                if let Some(target) = &health.sunbird_target
+                    && !health.sunbird_target_ok
+                {
                     issues += 1;
                     ui.label(
-                        RichText::new("Multiple Discord Phoenix installs found:")
-                            .color(ORANGE),
+                        RichText::new(format!(
+                            "Sunbird is set to start a different Discord: {}",
+                            target.display()
+                        ))
+                        .color(ORANGE),
                     );
-                    for path in &health.multiple_installs {
-                        ui.monospace(path.display().to_string());
+                    ui.label(
+                        RichText::new(
+                            "Close all Discord apps first; the Sunbird installer will ask which Discord to start.",
+                        )
+                        .small()
+                        .color(ui.visuals().weak_text_color()),
+                    );
+                    if ui.button("Reinstall Sunbird").clicked() {
+                        reinstall_sunbird = true;
                     }
-                    ui.label(format!(
-                        "Sunbird uses this folder: {}",
-                        canonical_app.display()
-                    ));
+                }
+
+                if health.discord_installs.len() > 1 {
+                    issues += 1;
+                    ui.label(RichText::new("Multiple Discord installs found:").color(ORANGE));
+                    for install in &health.discord_installs {
+                        let version = install.version.as_deref().unwrap_or("version unknown");
+                        let mut tags = Vec::new();
+                        if install.is_phoenix {
+                            tags.push("Phoenix");
+                        }
+                        if install.sunbird_targets {
+                            tags.push("Sunbird targets this");
+                        }
+                        let suffix = if tags.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [{}]", tags.join(", "))
+                        };
+                        let location = install.exe.as_deref().unwrap_or(&install.path);
+                        ui.monospace(format!("{version} · {}{}", location.display(), suffix));
+                    }
+                    if let Some(target) = &health.sunbird_target {
+                        ui.label(format!("Sunbird currently targets: {}", target.display()));
+                    }
                 }
 
                 if health.plugins_disabled {
@@ -1302,6 +1454,24 @@ impl PhoenixHelperApp {
         egui::CollapsingHeader::new("Details (log)")
             .default_open(false)
             .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.link("Open log file").clicked() {
+                        let path = logging::log_path(&self.paths);
+                        match logging::open_path(&path) {
+                            Ok(()) => self.push_log(format!("Opened log file: {}", path.display())),
+                            Err(err) => {
+                                self.message = Some(Message::err(format!(
+                                    "Could not open the log file: {err:#}"
+                                )));
+                            }
+                        }
+                    }
+                    ui.label(
+                        RichText::new(logging::log_path(&self.paths).display().to_string())
+                            .small()
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                });
                 egui::ScrollArea::vertical()
                     .max_height(160.0)
                     .stick_to_bottom(true)
