@@ -110,7 +110,7 @@ enum Msg {
     Log(String),
     Progress(install::Progress),
     Done { ok: bool, text: String },
-    QuitDone(Result<(), String>),
+    QuitDone(Result<(usize, bool), String>),
 }
 
 #[derive(Clone)]
@@ -162,6 +162,9 @@ struct PhoenixHelperApp {
 
     discord_running: bool,
     show_discord_warning: bool,
+    last_process_check: Instant,
+    quit_requested_at: Option<Instant>,
+    force_close_ready: bool,
 
     started: Instant,
 }
@@ -199,6 +202,9 @@ impl PhoenixHelperApp {
             launch_check_rx: None,
             discord_running: false,
             show_discord_warning: false,
+            last_process_check: Instant::now(),
+            quit_requested_at: None,
+            force_close_ready: false,
             started: Instant::now(),
         };
 
@@ -295,6 +301,9 @@ impl PhoenixHelperApp {
 
     fn begin_install(&mut self, ctx: &egui::Context) {
         if self.job.is_some() {
+            self.message = Some(Message::warn(
+                "Another operation is still running. Wait for it to finish.",
+            ));
             return;
         }
         if self
@@ -302,11 +311,23 @@ impl PhoenixHelperApp {
             .selected_version(&self.catalog, &self.custom_version)
             .is_none()
         {
-            self.message = Some(Message::err("Choose a valid version first."));
+            let text = if self.version_choice == install::VersionChoice::Custom
+                && !self.custom_version.trim().is_empty()
+                && !install::is_valid_version(&self.custom_version)
+            {
+                "Enter a version like 2.0.101321."
+            } else if matches!(self.catalog_status, RemoteInfo::Loading) {
+                "Version list is still loading. Try again in a moment."
+            } else {
+                "Choose a version first."
+            };
+            self.message = Some(Message::err(text));
             return;
         }
+        self.discord_running = install::discord_running(&self.paths);
         if self.discord_running {
             self.show_discord_warning = true;
+            self.last_process_check = Instant::now();
             return;
         }
         self.show_discord_warning = false;
@@ -339,6 +360,9 @@ impl PhoenixHelperApp {
 
     fn begin_sunbird_install(&mut self, ctx: &egui::Context) {
         if self.job.is_some() {
+            self.message = Some(Message::warn(
+                "Another operation is still running. Wait for it to finish.",
+            ));
             return;
         }
         self.message = None;
@@ -371,8 +395,11 @@ impl PhoenixHelperApp {
         });
     }
 
-    fn begin_quit_discord(&mut self, ctx: &egui::Context) {
+    fn begin_quit_discord(&mut self, ctx: &egui::Context, force: bool) {
         if self.job.is_some() {
+            self.message = Some(Message::warn(
+                "Another operation is still running. Wait for it to finish.",
+            ));
             return;
         }
         let (tx, rx) = mpsc::channel();
@@ -383,9 +410,54 @@ impl PhoenixHelperApp {
         };
         let paths = self.paths.clone();
         std::thread::spawn(move || {
-            let result = install::ask_discord_to_quit(&paths).map_err(|err| format!("{err:#}"));
+            let result = if force {
+                install::force_close_discord(&paths)
+            } else {
+                install::ask_discord_to_quit(&paths)
+            }
+            .map(|count| (count, force))
+            .map_err(|err| format!("{err:#}"));
             sender.send(Msg::QuitDone(result));
         });
+    }
+
+    fn retry_install(&mut self, ctx: &egui::Context) {
+        self.discord_running = install::discord_running(&self.paths);
+        if self.discord_running {
+            self.show_discord_warning = true;
+            self.message = Some(Message::warn("Discord is still running."));
+        } else {
+            self.show_discord_warning = false;
+            self.quit_requested_at = None;
+            self.force_close_ready = false;
+            self.begin_install(ctx);
+        }
+    }
+
+    /// Re-checks Phoenix processes once per second while a warning is visible.
+    fn tick_process_state(&mut self, ctx: &egui::Context) {
+        let watching = self.show_discord_warning || self.quit_requested_at.is_some();
+        if !watching {
+            return;
+        }
+        if self.last_process_check.elapsed() >= Duration::from_secs(1) {
+            self.last_process_check = Instant::now();
+            self.discord_running = install::discord_running(&self.paths);
+            if !self.discord_running {
+                if self.show_discord_warning {
+                    self.message = Some(Message::ok("Discord is closed."));
+                }
+                self.show_discord_warning = false;
+                self.quit_requested_at = None;
+                self.force_close_ready = false;
+            } else if self
+                .quit_requested_at
+                .is_some_and(|started| started.elapsed() >= Duration::from_secs(10))
+            {
+                self.force_close_ready = true;
+            }
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
     }
 
     fn launch_sunbird(&mut self, ctx: &egui::Context) {
@@ -519,6 +591,8 @@ impl PhoenixHelperApp {
                     self.phase = "Completed".into();
                     self.message = Some(Message::ok(text.clone()));
                     self.show_discord_warning = false;
+                    self.quit_requested_at = None;
+                    self.force_close_ready = false;
                 } else {
                     self.progress_target = self.progress_target.min(0.99);
                     self.phase = "Error".into();
@@ -542,12 +616,29 @@ impl PhoenixHelperApp {
                 self.discord_running = install::discord_running(&self.paths);
             }
             Msg::QuitDone(result) => match result {
-                Ok(()) => {
-                    self.message = Some(Message::warn(
-                        "Sent a close request to Discord. Try installing again in a few seconds.",
-                    ));
-                    self.push_log("Sent a close request to Discord.");
-                    self.discord_running = install::discord_running(&self.paths);
+                Ok((count, force)) => {
+                    if count == 0 {
+                        self.message = Some(Message::ok("Discord is not running."));
+                        self.push_log("Discord is not running.");
+                        self.discord_running = false;
+                        self.show_discord_warning = false;
+                        self.quit_requested_at = None;
+                        self.force_close_ready = false;
+                    } else if force {
+                        self.message = Some(Message::warn(format!(
+                            "Force-closed {count} Discord process(es)."
+                        )));
+                        self.push_log(format!("Force-closed {count} Discord process(es)."));
+                        self.discord_running = install::discord_running(&self.paths);
+                    } else {
+                        self.message = Some(Message::warn(format!(
+                            "Asked {count} Discord process(es) to close. Waiting up to 10 seconds…"
+                        )));
+                        self.push_log(format!("Asked {count} Discord process(es) to close."));
+                        self.quit_requested_at = Some(Instant::now());
+                        self.force_close_ready = false;
+                        self.discord_running = true;
+                    }
                 }
                 Err(err) => {
                     self.message = Some(Message::err(format!("Could not close Discord: {err}")));
@@ -960,7 +1051,7 @@ impl PhoenixHelperApp {
                 )
                 .fill(accent)
                 .min_size(Vec2::new(ui.available_width(), 46.0));
-                let enabled = self.job.is_none() && selected.is_some();
+                let enabled = self.job.is_none();
                 if ui.add_enabled(enabled, button).clicked() {
                     self.begin_install(ctx);
                 }
@@ -998,38 +1089,52 @@ impl PhoenixHelperApp {
     }
 
     fn discord_warning(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        if !(self.show_discord_warning || self.discord_running) {
+        if !self.show_discord_warning {
             return;
         }
         ui.add_space(8.0);
         let alpha = ctx.animate_bool_with_time(Id::unique("discord-warning"), true, 0.25);
         egui::Frame::new()
-            .fill(ORANGE.gamma_multiply(0.12 * alpha))
-            .stroke(egui::Stroke::new(1.0, ORANGE.gamma_multiply(0.6 * alpha)))
+            .fill(ORANGE.gamma_multiply(0.14 * alpha))
+            .stroke(egui::Stroke::new(1.0, ORANGE.gamma_multiply(0.7 * alpha)))
             .corner_radius(10)
             .inner_margin(10)
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new("Discord is running, close it first")
+                    RichText::new("Discord is running - close it to install the update")
                         .strong()
                         .color(ORANGE),
                 );
-                ui.label("Discord must be closed for the install to be correct.");
+                ui.label("Phoenix must be closed before the install can replace its files.");
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(self.job.is_none(), egui::Button::new("Close"))
+                        .add_enabled(self.job.is_none(), egui::Button::new("Close Discord"))
                         .clicked()
                     {
-                        self.begin_quit_discord(ctx);
+                        self.begin_quit_discord(ctx, false);
                     }
-                    if ui.small_button("Check again").clicked() {
-                        self.discord_running = install::discord_running(&self.paths);
-                        if !self.discord_running {
-                            self.show_discord_warning = false;
-                            self.message = Some(Message::ok("Discord looks closed."));
-                        }
+                    if ui.button("Try again").clicked() {
+                        self.retry_install(ctx);
                     }
                 });
+                if self.force_close_ready {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Discord is still running after 10 seconds.").color(ORANGE),
+                    );
+                    if ui
+                        .add_enabled(self.job.is_none(), egui::Button::new("Force close"))
+                        .clicked()
+                    {
+                        self.begin_quit_discord(ctx, true);
+                    }
+                } else if self.quit_requested_at.is_some() {
+                    ui.label(
+                        RichText::new("Waiting for Discord to close…")
+                            .small()
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                }
             });
     }
 
@@ -1245,6 +1350,7 @@ impl eframe::App for PhoenixHelperApp {
         let ctx = ui.ctx().clone();
         self.poll_background(&ctx);
         self.maybe_start_update_check(&ctx);
+        self.tick_process_state(&ctx);
         self.tick_animations(&ctx);
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -1287,25 +1393,7 @@ fn run_install(
         }
     }
 
-    let version = choice.selected_version(&catalog, &custom).ok_or_else(|| {
-        anyhow::anyhow!(
-            "No version selected. Check your internet connection or enter a version manually."
-        )
-    })?;
-    if !install::is_valid_version(&version) {
-        anyhow::bail!("Invalid version: {version}");
-    }
-
-    let known = catalog.lookup(&version).cloned();
-    let build = install::BuildInfo {
-        version: version.clone(),
-        sha256: known.as_ref().and_then(|b| b.sha256.clone()),
-        size: known.as_ref().and_then(|b| b.size),
-        source: known
-            .as_ref()
-            .map(|b| b.source)
-            .unwrap_or(install::BuildSource::Custom),
-    };
+    let build = update::resolve_build(&choice, &custom, &catalog)?;
     sender.log(format!(
         "Selected version: {} ({})",
         build.version,
@@ -1346,17 +1434,10 @@ fn run_install(
     for warning in &report.warnings {
         sender.log(format!("Warning: {warning}"));
     }
-    if report.verified {
-        Ok(format!(
-            "Discord Phoenix {} installed. SHA-256 verified.",
-            report.version
-        ))
-    } else {
-        Ok(format!(
-            "Discord Phoenix {} installed. SHA-256 was not available; archive structure validated.",
-            report.version
-        ))
-    }
+    let installed = crate::version::detect(paths)
+        .version
+        .unwrap_or_else(|| report.version.clone());
+    Ok(format!("Installed Discord Phoenix {installed}"))
 }
 
 // ---------------------------------------------------------------------------

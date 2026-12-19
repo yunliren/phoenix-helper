@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 use crate::paths::{Layout, Paths};
 
@@ -873,72 +874,126 @@ fn copy_dir_all(from: &Path, to: &Path) -> Result<()> {
 // Running Discord process
 // ---------------------------------------------------------------------------
 
+/// PIDs of processes that belong to this Phoenix install.
+///
+/// Matching is by executable path, so a regular Discord or Discord PTB install
+/// (`%LOCALAPPDATA%\Discord\...`) never blocks Phoenix installs.
+pub fn phoenix_pids(paths: &Paths) -> Vec<u32> {
+    let roots = process_roots(paths);
+    if roots.is_empty() {
+        return Vec::new();
+    }
+
+    let Ok(mut system) = System::new() else {
+        return Vec::new();
+    };
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
+    );
+
+    let mut found = Vec::new();
+    for (pid, process) in system.processes() {
+        let Some(exe) = process.exe() else {
+            continue;
+        };
+        if exe.as_os_str().is_empty() {
+            continue;
+        }
+        if roots.iter().any(|root| path_is_within(exe, root)) {
+            found.push(pid.as_u32());
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
 pub fn discord_running(paths: &Paths) -> bool {
-    if paths.override_active {
-        return false;
+    !phoenix_pids(paths).is_empty()
+}
+
+/// Asks only Phoenix processes to close (graceful, no force kill).
+pub fn ask_discord_to_quit(paths: &Paths) -> Result<usize> {
+    let pids = phoenix_pids(paths);
+    for pid in &pids {
+        signal_process(*pid, false)?;
     }
+    Ok(pids.len())
+}
+
+/// Force-kills only Phoenix processes.
+pub fn force_close_discord(paths: &Paths) -> Result<usize> {
+    let pids = phoenix_pids(paths);
+    for pid in &pids {
+        signal_process(*pid, true)?;
+    }
+    Ok(pids.len())
+}
+
+fn process_roots(paths: &Paths) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
     match paths.layout {
-        Layout::Windows => command_output(
-            "tasklist",
-            &["/FI", "IMAGENAME eq Discord.exe", "/FO", "CSV", "/NH"],
-        )
-        .map(|out| out.to_lowercase().contains("discord.exe"))
-        .unwrap_or(false),
-        Layout::Linux => {
-            let pattern = paths
-                .discord_executable()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| paths.install_root.display().to_string());
-            pgrep_matches(&pattern) || pgrep_matches("Discord")
-        }
+        // ~/Applications is too broad on macOS; match Phoenix-named bundles only.
         Layout::Macos => {
-            let pattern = paths
-                .discord_executable()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "Discord Phoenix".to_string());
-            pgrep_matches(&pattern) || pgrep_matches("Discord")
+            roots.extend(
+                paths
+                    .discord_app_bundles()
+                    .into_iter()
+                    .filter(|app| crate::paths::file_name_lower(app).contains("phoenix")),
+            );
         }
+        _ => roots.push(paths.app_dir()),
+    }
+    if paths.layout != Layout::Macos
+        && let Some(exe) = paths.discord_executable()
+        && let Some(parent) = exe.parent()
+    {
+        roots.push(parent.to_path_buf());
+    }
+    roots.retain(|path| !path.as_os_str().is_empty());
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+/// Is `exe` inside `root`? Windows paths are compared case-insensitively and
+/// on component boundaries (`app` must not match `app-backup`).
+pub fn path_is_within(exe: &Path, root: &Path) -> bool {
+    if cfg!(windows) {
+        let exe = exe.to_string_lossy().replace('/', "\\").to_lowercase();
+        let root = root
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase();
+        !root.is_empty() && (exe == root || exe.starts_with(&(root + "\\")))
+    } else {
+        exe.starts_with(root)
     }
 }
 
-pub fn ask_discord_to_quit(paths: &Paths) -> Result<()> {
-    if paths.override_active {
-        return Ok(());
+fn signal_process(pid: u32, force: bool) -> Result<()> {
+    let pid = pid.to_string();
+    #[cfg(windows)]
+    {
+        let mut command = Command::new("taskkill");
+        command.args(["/PID", &pid]);
+        if force {
+            command.arg("/F");
+        }
+        let _ = command.status().context("Could not run taskkill")?;
     }
-    match paths.layout {
-        Layout::Windows => {
-            // Ask nicely first (NO /F).
-            let _ = Command::new("taskkill")
-                .args(["/IM", "Discord.exe"])
-                .status()
-                .context("Could not run taskkill")?;
-            Ok(())
-        }
-        Layout::Linux => {
-            let pattern = paths.install_root.display().to_string();
-            let _ = Command::new("pkill")
-                .args(["-TERM", "-f", &pattern])
-                .status();
-            Ok(())
-        }
-        Layout::Macos => {
-            let _ = Command::new("pkill")
-                .args(["-TERM", "-f", "Discord Phoenix"])
-                .status();
-            Ok(())
-        }
+    #[cfg(not(windows))]
+    {
+        let signal = if force { "-KILL" } else { "-TERM" };
+        let _ = Command::new("kill")
+            .args([signal, &pid])
+            .status()
+            .context("Could not run kill")?;
     }
-}
-
-fn pgrep_matches(pattern: &str) -> bool {
-    command_output("pgrep", &["-f", pattern])
-        .map(|out| !out.trim().is_empty())
-        .unwrap_or(false)
-}
-
-fn command_output(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
-    Some(String::from_utf8_lossy(&output.stdout).to_string())
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -961,7 +1016,7 @@ pub fn human_bytes(bytes: u64) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Testler
+// Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -1062,6 +1117,24 @@ mod tests {
         assert_eq!(strip_files_prefix(Path::new("other/Discord.exe")), None);
         assert_eq!(strip_files_prefix(Path::new("files/../evil.exe")), None);
         assert_eq!(strip_files_prefix(Path::new("/files/evil.exe")), None);
+    }
+
+    #[test]
+    fn process_path_matching_is_scoped_to_the_install() {
+        let root = Path::new("/opt/discord-phoenix");
+        assert!(path_is_within(
+            Path::new("/opt/discord-phoenix/Discord"),
+            root
+        ));
+        assert!(path_is_within(
+            Path::new("/opt/discord-phoenix/bin/discord-phoenix"),
+            root
+        ));
+        assert!(!path_is_within(
+            Path::new("/opt/discord-phoenix-backup/Discord"),
+            root
+        ));
+        assert!(!path_is_within(Path::new("/opt/discord/Discord"), root));
     }
 
     #[test]
@@ -1241,5 +1314,29 @@ mod tests {
             "Discord not installed"
         );
         assert!(!last.is_empty());
+    }
+
+    /// Same resolution + install path as the "Update now" button, into a temp
+    /// PHOENIX_HELPER_HOME. Manual only:
+    /// `cargo test newest_update_changes_version_readout -- --ignored --nocapture`
+    #[test]
+    #[ignore = "Requires internet and a ~200 MB download"]
+    fn newest_update_changes_version_readout() {
+        let tmp = TempDir::new("network-latest");
+        let root = tmp.path().join("home");
+        fs::create_dir_all(&root).unwrap();
+        let paths = Paths::with_override(root, Layout::current());
+        let catalog = fetch_catalog().expect("could not fetch version info");
+        let build = crate::update::resolve_build(&VersionChoice::Newest, "", &catalog)
+            .expect("could not resolve the newest version");
+        let before = crate::version::detect(&paths).version;
+        install_build(&paths, &build, &mut |_p| {}).expect("installation failed");
+        let after = crate::version::detect(&paths).version;
+        eprintln!(
+            "before={before:?} after={after:?} expected={}",
+            build.version
+        );
+        assert_eq!(after.as_deref(), Some(build.version.as_str()));
+        assert_ne!(before, after);
     }
 }

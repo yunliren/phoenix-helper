@@ -1,7 +1,9 @@
 //! Phoenix update checking: installed version vs. Discord's newest manifest,
 //! with Sunbird's recommended version for the compatibility hint.
 
-use crate::install::{self, VersionCatalog};
+use anyhow::{Context, Result, bail};
+
+use crate::install::{self, BuildInfo, BuildSource, VersionCatalog, VersionChoice};
 use crate::paths::Paths;
 use crate::version::{self, is_newer};
 
@@ -41,6 +43,30 @@ pub fn phoenix_update(installed: Option<&str>, latest: Option<&str>) -> PhoenixU
 /// Should the card warn that Sunbird may not support the newest build?
 pub fn needs_sunbird_warning(latest: Option<&str>, recommended: Option<&str>) -> bool {
     matches!((latest, recommended), (Some(latest), Some(recommended)) if is_newer(latest, recommended))
+}
+
+/// Turns a picker choice into a concrete build. The download URL is derived
+/// from the version; the SHA-256 is only known for catalog entries.
+pub fn resolve_build(
+    choice: &VersionChoice,
+    custom: &str,
+    catalog: &VersionCatalog,
+) -> Result<BuildInfo> {
+    let version = choice.selected_version(catalog, custom).context(
+        "No version selected. Check your internet connection or enter a version manually.",
+    )?;
+    if !install::is_valid_version(&version) {
+        bail!("Invalid version: {version}");
+    }
+    let known = catalog.lookup(&version);
+    Ok(BuildInfo {
+        version,
+        sha256: known.and_then(|build| build.sha256.clone()),
+        size: known.and_then(|build| build.size),
+        source: known
+            .map(|build| build.source)
+            .unwrap_or(BuildSource::Custom),
+    })
 }
 
 pub fn check(paths: &Paths) -> anyhow::Result<UpdateInfo> {
@@ -108,6 +134,36 @@ mod tests {
             Some("2.0.101321")
         ));
         assert!(!needs_sunbird_warning(Some("2.0.101652"), None));
+    }
+
+    #[test]
+    fn resolves_default_choice_to_newest() {
+        let catalog = VersionCatalog {
+            latest: Some(BuildInfo {
+                version: "2.0.101652".into(),
+                sha256: Some("abc".into()),
+                size: Some(1),
+                source: BuildSource::Latest,
+            }),
+            recommended: Some(BuildInfo {
+                version: "2.0.101321".into(),
+                sha256: Some("def".into()),
+                size: Some(2),
+                source: BuildSource::SunbirdRecommended,
+            }),
+            ..Default::default()
+        };
+
+        let build = resolve_build(&VersionChoice::default(), "", &catalog).unwrap();
+        assert_eq!(build.version, "2.0.101652");
+        assert_eq!(build.sha256.as_deref(), Some("abc"));
+
+        let build = resolve_build(&VersionChoice::Custom, "2.0.100000", &catalog).unwrap();
+        assert_eq!(build.version, "2.0.100000");
+        assert_eq!(build.sha256, None);
+        assert_eq!(build.source, BuildSource::Custom);
+
+        assert!(resolve_build(&VersionChoice::Custom, "bad/../x", &catalog).is_err());
     }
 
     /// Manual only: reads the real install and the network (never modifies anything).

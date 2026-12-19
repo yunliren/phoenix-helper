@@ -27,6 +27,8 @@ The selector is filled from Discord's manifest and Sunbird's `discord.json`. If 
 
 The **Updates** card checks for new Phoenix builds at startup, every 30 minutes while the window is open, and whenever you press **Check now**. It reads the actually installed version (Windows: the `Discord.exe` PE version resource; Linux/macOS: the Sunbird marker or app bundle, with Phoenix Helper's own install record as a fallback) and compares it with Discord's newest stable manifest. It shows either "Discord Phoenix is up to date (x)" or "Update available: x (you have y)" with an **Update now** button that pre-selects that version and starts the install. If the newest build is ahead of Sunbird's recommendation it adds "Sunbird may not support the newest build yet". Network failures only show "Could not check for updates (offline?)".
 
+Process checks are by executable path: only processes under the Phoenix install folder block an update, so a regular Discord or Discord PTB install never does. If Phoenix is running when you press install/update, a warning card appears with **Close Discord** (graceful) and **Try again**; after 10 seconds a **Force close** option appears. Success and failure are shown as visible banners, not only in the log.
+
 The **Problem check** panel:
 
 - Explains and resets Sunbird safe mode (`unclean-starts` >= 2).
@@ -128,12 +130,18 @@ In this mode Sunbird/Discord paths are looked up under that folder and closing t
 cargo test
 ```
 
-23 unit tests cover path logic, tar path safety, backup rotation, all three platform layouts, the version-to-URL builder, the selector's default logic, launcher shortcut decisions, version comparison, version-source priority, plist parsing and update-state decisions, using temporary folders only. Real-environment checks (reading the actual `Discord.exe`, a full network install) are marked ignored.
+25 unit tests cover path logic, tar path safety, backup rotation, all three platform layouts, the version-to-URL builder, the selector's default logic, launcher shortcut decisions, version comparison, version-source priority, plist parsing, update-state decisions and process-path matching, using temporary folders only. Real-environment checks (reading the actual `Discord.exe`, a full network install) are marked ignored.
 
 Real download + extraction + install test (downloads about 200 MB and installs only into a temp folder):
 
 ```powershell
 cargo test full_install_from_network -- --ignored
+```
+
+The same for the "Update now" path, checking that the version readout changes:
+
+```powershell
+cargo test newest_update_changes_version_readout -- --ignored --nocapture
 ```
 
 ## Project layout
