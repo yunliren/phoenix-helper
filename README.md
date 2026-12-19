@@ -41,6 +41,13 @@ The **Problem check** panel:
 - Lists every Discord install it can find (Phoenix, regular Discord, PTB) with its version, marking the Phoenix one and the one Sunbird currently targets.
 - Reports when `plugins.json` has an empty `enabled` list but plugin files exist.
 
+The **Shortcuts** subsection under Problem check:
+
+- Creates/refreshes the canonical **Discord Phoenix (Sunbird)** shortcut (pointing at `sunbird.exe` when Sunbird is installed, otherwise the Phoenix `Discord.exe`).
+- Lists every Discord/Phoenix/Sunbird `.lnk` (Windows) or `.desktop` (Linux) entry from the Start Menu/applications folder and Desktop, with its resolved target, tagged `[OK]`, `[WRONG]`, `[DUPLICATE]` or `[STALE]`.
+- **Fix shortcuts** refreshes the canonical shortcut and retargets an existing "Discord Phoenix" shortcut at Sunbird. The checkbox **also remove duplicate Discord shortcuts** (off by default) only removes Phoenix-named duplicates that point nowhere useful; Discord's own shortcuts are never deleted.
+- The list collapses automatically when there are more than 5 entries.
+
 ## Build
 
 Requirements: current Rust stable (this project was built with Rust 1.97.1).
@@ -134,7 +141,7 @@ In this mode Sunbird/Discord paths and the log file are placed under that folder
 cargo test
 ```
 
-30 unit tests cover path logic, tar path safety, backup rotation, all three platform layouts, the version-to-URL builder, the selector's default logic, launcher shortcut decisions, version comparison, version-source priority, plist parsing, update-state decisions, process-path matching, launch classification, discord.txt parsing, install listing and log rotation, using temporary folders only. Real-environment checks (reading the actual `Discord.exe`, a full network install) are marked ignored.
+32 unit tests cover path logic, tar path safety, backup rotation, all three platform layouts, the version-to-URL builder, the selector's default logic, shortcut classification (OK/WRONG/DUPLICATE/STALE), `.desktop` parsing, version comparison, version-source priority, plist parsing, update-state decisions, process-path matching, launch classification, discord.txt parsing, install listing and log rotation, using temporary folders only. Real-environment checks (reading the actual `Discord.exe`, a full network install) are marked ignored.
 
 Real download + extraction + install test (downloads about 200 MB and installs only into a temp folder):
 
@@ -154,7 +161,7 @@ cargo test newest_update_changes_version_readout -- --ignored --nocapture
 - `src/install.rs` — download, SHA-256, brotli + tar, backup, install, Discord process
 - `src/version.rs` — real installed-version detection (PE resource, markers, install record) and Discord install listing
 - `src/update.rs` — update-check decisions and fetching
-- `src/shortcut.rs` — Start Menu / `.desktop` launcher shortcut
+- `src/shortcut.rs` — canonical launcher shortcut and the Shortcuts manager (scan, classify, fix)
 - `src/logging.rs` — persistent log file and OS "open" helper
 - `src/paths.rs` — platform paths and `PHOENIX_HELPER_HOME`
 - `src/sunbird.rs` — Sunbird detection, installation, launching, `discord.txt`

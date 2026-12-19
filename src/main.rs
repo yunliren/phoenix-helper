@@ -163,6 +163,10 @@ struct PhoenixHelperApp {
     update_rx: Option<Receiver<Result<update::UpdateInfo, String>>>,
     last_update_check: Option<Instant>,
 
+    shortcuts: Option<shortcut::ShortcutScan>,
+    shortcuts_rx: Option<Receiver<shortcut::ShortcutScan>>,
+    remove_duplicate_shortcuts: bool,
+
     health: HealthReport,
 
     job: Option<Job>,
@@ -206,6 +210,9 @@ impl PhoenixHelperApp {
             update: UpdateState::Loading,
             update_rx: None,
             last_update_check: None,
+            shortcuts: None,
+            shortcuts_rx: None,
+            remove_duplicate_shortcuts: false,
             health: HealthReport::default(),
             job: None,
             progress_visible: false,
@@ -479,6 +486,136 @@ impl PhoenixHelperApp {
         ctx.request_repaint_after(Duration::from_secs(1));
     }
 
+    fn start_shortcut_scan(&mut self, ctx: &egui::Context) {
+        if self.shortcuts_rx.is_some() {
+            return;
+        }
+        let paths = self.paths.clone();
+        let (tx, rx) = mpsc::channel();
+        self.shortcuts_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let scan = shortcut::scan(&paths);
+            let _ = tx.send(scan);
+            ctx.request_repaint();
+        });
+    }
+
+    fn fix_shortcuts(&mut self, ctx: &egui::Context) {
+        let Some(scan) = self.shortcuts.clone() else {
+            return;
+        };
+        let report = shortcut::fix(&self.paths, self.remove_duplicate_shortcuts, &scan);
+        for action in &report.actions {
+            self.push_log(action.clone());
+        }
+        for error in &report.errors {
+            self.push_log(format!("Shortcut error: {error}"));
+        }
+        let mut lines = report.actions.clone();
+        lines.extend(report.errors.iter().map(|error| format!("Error: {error}")));
+        if lines.is_empty() {
+            lines.push("No shortcut changes were needed.".into());
+        }
+        self.message = Some(if report.errors.is_empty() {
+            Message::ok(lines.join("\n"))
+        } else {
+            Message::warn(lines.join("\n"))
+        });
+        self.shortcuts = None;
+        self.start_shortcut_scan(ctx);
+    }
+
+    fn shortcuts_section(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        ui.add_space(4.0);
+        let mut fix = false;
+        let mut rescan = false;
+
+        egui::CollapsingHeader::new("Shortcuts")
+            .default_open(false)
+            .show(ui, |ui| {
+                if self.shortcuts.is_none() && self.shortcuts_rx.is_none() {
+                    self.start_shortcut_scan(ctx);
+                }
+                if self.shortcuts_rx.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(14.0));
+                        ui.label("Scanning shortcuts…");
+                    });
+                }
+
+                let Some(scan) = self.shortcuts.clone() else {
+                    return;
+                };
+
+                match (&scan.canonical_path, &scan.canonical_target) {
+                    (Some(path), Some(target)) => {
+                        ui.label(
+                            RichText::new(format!(
+                                "Canonical: {} → {}",
+                                path.display(),
+                                target.display()
+                            ))
+                            .small(),
+                        );
+                    }
+                    _ => {
+                        ui.label(
+                            RichText::new(
+                                "Canonical shortcut needs Discord Phoenix or Sunbird.",
+                            )
+                            .small(),
+                        );
+                    }
+                }
+
+                ui.horizontal(|ui| {
+                    if ui.button("Fix shortcuts").clicked() {
+                        fix = true;
+                    }
+                    if ui.small_button("Refresh").clicked() {
+                        rescan = true;
+                    }
+                });
+                ui.checkbox(
+                    &mut self.remove_duplicate_shortcuts,
+                    "also remove duplicate Discord shortcuts",
+                );
+                ui.label(
+                    RichText::new(
+                        "Off by default. Only exact-name duplicates that point nowhere useful are removed; Discord's own shortcuts are never touched.",
+                    )
+                    .small()
+                    .color(ui.visuals().weak_text_color()),
+                );
+
+                if scan.entries.is_empty() {
+                    ui.label("No Discord/Phoenix/Sunbird shortcuts found.");
+                } else if scan.entries.len() > 5 {
+                    egui::CollapsingHeader::new(format!(
+                        "Shortcut list ({} entries)",
+                        scan.entries.len()
+                    ))
+                    .default_open(false)
+                    .show(ui, |ui| render_shortcut_list(ui, &scan.entries));
+                } else {
+                    render_shortcut_list(ui, &scan.entries);
+                }
+
+                for error in &scan.errors {
+                    ui.label(RichText::new(error).small().color(RED));
+                }
+            });
+
+        if rescan {
+            self.shortcuts = None;
+            self.start_shortcut_scan(ctx);
+        }
+        if fix {
+            self.fix_shortcuts(ctx);
+        }
+    }
+
     fn launch_sunbird(&mut self, ctx: &egui::Context) {
         let wrong_target = self
             .sunbird
@@ -586,6 +723,15 @@ impl PhoenixHelperApp {
             }
         }
 
+        // Shortcut scan (background, started when the section is opened)
+        if let Some(rx) = self.shortcuts_rx.take() {
+            match rx.try_recv() {
+                Ok(scan) => self.shortcuts = Some(scan),
+                Err(TryRecvError::Empty) => self.shortcuts_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+
         // Post-launch check: did Discord actually appear, and which one?
         if let Some(rx) = self.launch_check_rx.take() {
             match rx.try_recv() {
@@ -680,6 +826,7 @@ impl PhoenixHelperApp {
                     self.show_discord_warning = false;
                     self.quit_requested_at = None;
                     self.force_close_ready = false;
+                    self.shortcuts = None;
                 } else {
                     self.progress_target = self.progress_target.min(0.99);
                     self.phase = "Error".into();
@@ -741,7 +888,11 @@ impl PhoenixHelperApp {
         if self.started.elapsed().as_secs_f32() < 1.6 {
             ctx.request_repaint();
         }
-        if self.job.is_some() || self.update_rx.is_some() || self.launch_check_rx.is_some() {
+        if self.job.is_some()
+            || self.update_rx.is_some()
+            || self.launch_check_rx.is_some()
+            || self.shortcuts_rx.is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
         if let Some(last) = self.last_update_check {
@@ -1421,6 +1572,7 @@ impl PhoenixHelperApp {
                         reinstall_sunbird = true;
                     }
                 });
+                self.shortcuts_section(ui, ctx);
             });
 
         if refresh {
@@ -1662,4 +1814,33 @@ fn status_row(
         });
     });
     clicked
+}
+
+fn render_shortcut_list(ui: &mut Ui, entries: &[shortcut::ClassifiedShortcut]) {
+    for item in entries {
+        let color = match item.status {
+            shortcut::ShortcutStatus::Ok => GREEN,
+            shortcut::ShortcutStatus::Wrong => RED,
+            shortcut::ShortcutStatus::Duplicate => ORANGE,
+            shortcut::ShortcutStatus::Stale => RED,
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(item.status.tag()).strong().color(color));
+            ui.label(RichText::new(&item.entry.name).strong());
+            if item.canonical {
+                ui.label(RichText::new("(canonical)").small().color(GREEN));
+            }
+            ui.label(
+                RichText::new(
+                    item.entry
+                        .target
+                        .as_ref()
+                        .map(|target| target.display().to_string())
+                        .unwrap_or_else(|| "target unknown".into()),
+                )
+                .small()
+                .monospace(),
+            );
+        });
+    }
 }

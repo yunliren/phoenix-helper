@@ -185,6 +185,20 @@ mod tests {
         for process in crate::install::discord_processes(&paths) {
             eprintln!("process: {process:?}");
         }
+        let shortcuts = crate::shortcut::scan(&paths);
+        eprintln!(
+            "canonical: {:?} -> {:?}",
+            shortcuts.canonical_path, shortcuts.canonical_target
+        );
+        for item in &shortcuts.entries {
+            eprintln!(
+                "shortcut {:?}: {} -> {:?}",
+                item.status, item.entry.name, item.entry.target
+            );
+        }
+        for error in &shortcuts.errors {
+            eprintln!("shortcut error: {error}");
+        }
         assert!(info.latest.is_some(), "no latest version");
     }
 }
